@@ -241,7 +241,7 @@ class LanzouPage {
         for (final value
             in literal == null ? resolve(match[1]!, {}) : [literal])
           if (Uri.tryParse(value) case final uri?)
-            if (RegExp(r'(?:^|/)ajax(?:m|file)\.php$').hasMatch(uri.path) &&
+            if (RegExp(r'(?:^|/)ajax(?:m|files?)\.php$').hasMatch(uri.path) &&
                 RegExp(r'^\d+$').hasMatch(uri.queryParameters['file'] ?? ''))
               value,
       };

@@ -15,6 +15,7 @@ import '../platform/file_access.dart';
 import 'media_backend.dart';
 import 'playback_backend_factory.dart';
 import 'playback_controller.dart';
+import 'playback_runtime.dart';
 import 'subtitle_files.dart';
 import 'subtitle_matching.dart';
 
@@ -212,6 +213,9 @@ PlaybackController cloudPlayback(
       await services.cleanups.ready(source.cleanup);
       await services.cleanups.drain();
     },
+    initializePlayback: backendFactory == null
+        ? PlaybackRuntime.shared.ensureInitialized
+        : null,
     backendFactory:
         backendFactory ??
         (entry, hardware) => createPlaybackBackend(
@@ -260,6 +264,9 @@ PlaybackController downloadedPlayback(
     prepare: (entry, _) => downloadedSource(services, tasks[entry.id]!),
     retain: (_) {},
     release: (_) async {},
+    initializePlayback: backendFactory == null
+        ? PlaybackRuntime.shared.ensureInitialized
+        : null,
     backendFactory:
         backendFactory ??
         (entry, hardware) => createPlaybackBackend(

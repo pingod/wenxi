@@ -30,6 +30,8 @@ import 'account_cookie.dart';
 import 'account_info_page.dart';
 import 'cloud_accounts_page.dart';
 import 'common.dart';
+import 'batch_share_dialog.dart';
+import 'share_options_dialog.dart';
 import 'baidu_download_prompt.dart';
 import 'baidu_share_route_picker.dart';
 import 'parser_site_picker.dart';
@@ -41,12 +43,14 @@ import '../upload/upload_folder.dart';
 import 'login_page.dart';
 import 'preview_page.dart';
 import 'cloud_favorites_page.dart';
+import 'cloud_favorite_dialog.dart';
 import 'loading_indicator.dart';
 import 'skeleton_loading.dart';
 import 'cloud_upload_drop_target.dart';
 import '../data/state_store.dart' show CloudAccountProfile;
 import '../transfer/rapid_transfer_task.dart';
 import 'uc_video_download.dart';
+import 'download_location_picker.dart';
 
 class BrowserPage extends StatefulWidget {
   const BrowserPage(
@@ -510,6 +514,7 @@ class _BrowserPageState extends State<BrowserPage> {
     if (accountRevision !=
         widget.services.cloud.sessionCredential(session)?.updatedAt) {
       _directoryCheckpoints.clear();
+      _displayInputs = null;
     }
     if ((_searchResults || widget.searchPage) &&
         accountRevision !=
@@ -979,7 +984,10 @@ class _BrowserPageState extends State<BrowserPage> {
     }, label: '正在读取选集…');
   }
 
-  Future<void> _download(List<CloudFile> files) async {
+  Future<void> _download(
+    List<CloudFile> files, {
+    bool chooseLocation = false,
+  }) async {
     if (PublicShareRoute.uses(session)) {
       final ready = await withParserPassword<bool>(
         context,
@@ -1023,6 +1031,12 @@ class _BrowserPageState extends State<BrowserPage> {
         !mounted) {
       return;
     }
+    final location = await chooseDownloadLocation(
+      context,
+      widget.services,
+      alwaysAsk: chooseLocation,
+    );
+    if (location == null || !mounted) return;
     final added = await busy<int>(context, () async {
       _checkAccount();
       final collected = await widget.services.cloud.collect(session, files);
@@ -1040,7 +1054,10 @@ class _BrowserPageState extends State<BrowserPage> {
               .copyWith(relativePath: item.$2),
         );
       }
-      final ids = await widget.services.downloads.enqueueAll(specs);
+      final ids = await widget.services.downloads.enqueueAll(
+        specs,
+        location: location,
+      );
       return ids.length;
     }, label: '正在添加下载任务…');
     if (mounted && added != null && added > 0) {
@@ -1193,7 +1210,10 @@ class _BrowserPageState extends State<BrowserPage> {
                   children: [
                     for (final account in accounts)
                       ListTile(
-                        leading: const Icon(CupertinoIcons.cloud),
+                        leading: PlatformMark(
+                          platform: account.platform,
+                          size: 30,
+                        ),
                         title: Text(account.platform.label),
                         subtitle: Text(account.name),
                         onTap: () => Navigator.pop(context, account),
@@ -1287,12 +1307,31 @@ class _BrowserPageState extends State<BrowserPage> {
       return;
     }
     if (action == 'favorite') {
+      final source = session, revision = accountRevision;
+      final trail = List<(String, String)>.of(_trailFor(files.first));
+      var folderId = '';
+      if (!widget.services.favorites.contains(source, files.first)) {
+        final selected = await chooseCloudFavoriteFolder(
+          context,
+          widget.services.favorites,
+          resourceName: files.first.displayName,
+          title: '添加收藏',
+          confirmLabel: '收藏',
+        );
+        if (selected == null || !mounted) return;
+        folderId = selected;
+      }
       final saved = await busy(context, () async {
+        require(
+          session == source && accountRevision == revision,
+          '来源账号或目录已变化，请重新选择',
+        );
         _checkAccount();
         return widget.services.favorites.toggle(
-          session,
+          source,
           files.first,
-          _trailFor(files.first),
+          trail,
+          folderId: folderId,
         );
       });
       if (mounted && saved != null) {
@@ -1301,8 +1340,8 @@ class _BrowserPageState extends State<BrowserPage> {
       }
       return;
     }
-    if (action == 'download') {
-      await _download(files);
+    if (action == 'download' || action == 'download-to') {
+      await _download(files, chooseLocation: action == 'download-to');
       return;
     }
     if (action == 'uc-playable') {
@@ -1353,7 +1392,7 @@ class _BrowserPageState extends State<BrowserPage> {
       return;
     }
     String? target, name;
-    ShareOptions? options;
+    ShareRequest? shareRequest;
     if (action == 'rename') {
       name = await askText(context, '重命名', initial: files.first.name);
       if (name == null || name.trim().isEmpty || !mounted) return;
@@ -1377,11 +1416,34 @@ class _BrowserPageState extends State<BrowserPage> {
       }
     }
     if (action == 'share') {
-      options = await showDialog<ShareOptions>(
+      shareRequest = await showDialog<ShareRequest>(
         context: context,
-        builder: (_) => _ShareOptionsDialog(files, session.platform),
+        builder: (_) => ShareOptionsDialog(files, session.platform),
       );
-      if (options == null || !mounted) return;
+      if (shareRequest == null || !mounted) return;
+      if (shareRequest.individual) {
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => BatchShareDialog(
+            files: files,
+            options: shareRequest!.options,
+            guard: _checkAccount,
+            copy: widget.services.copyText,
+            create: (file, options) =>
+                widget.services.cloud.withSession(session, () {
+                  _checkAccount();
+                  return connector.createShare(
+                    session,
+                    [file],
+                    options,
+                    widget.services.cloud.credential(session.platform),
+                  );
+                }),
+          ),
+        );
+        return;
+      }
     }
     final destination = action == 'save' ? _pickedDestination : null;
     final result = await busy<Object>(
@@ -1407,7 +1469,12 @@ class _BrowserPageState extends State<BrowserPage> {
               () => widget.services.cloud.saveShare(session, files, target!),
             );
           case 'share':
-            return connector.createShare(session, files, options!, c);
+            return connector.createShare(
+              session,
+              files,
+              shareRequest!.options,
+              c,
+            );
         }
         return true;
       }),
@@ -1516,6 +1583,13 @@ class _BrowserPageState extends State<BrowserPage> {
                   leading: const Icon(CupertinoIcons.arrow_down_circle),
                   title: const Text('下载'),
                   onTap: () => Navigator.pop(context, 'download'),
+                ),
+              if (supportsDownloadLocationChoice &&
+                  _provider.canDownloadFile(session, file))
+                ListTile(
+                  leading: const Icon(CupertinoIcons.folder),
+                  title: const Text('下载到…'),
+                  onTap: () => Navigator.pop(context, 'download-to'),
                 ),
               if (file.isDirectory || _provider.canDownloadFile(session, file))
                 ListTile(
@@ -1631,6 +1705,13 @@ class _BrowserPageState extends State<BrowserPage> {
           value: 'download',
           label: '下载$count',
           icon: CupertinoIcons.arrow_down_circle,
+        ),
+      if (supportsDownloadLocationChoice &&
+          files.every((f) => _provider.canDownloadFile(session, f)))
+        const AppMenuAction(
+          value: 'download-to',
+          label: '下载到…',
+          icon: CupertinoIcons.folder,
         ),
       if (files.every(
         (f) => f.isDirectory || _provider.canDownloadFile(session, f),
@@ -3635,6 +3716,14 @@ class _BrowserPageState extends State<BrowserPage> {
             ? '选择目标文件夹'
             : session.title.ifEmpty(session.platform.label),
         actions: [
+          if (widget.picking)
+            Padding(
+              padding: const EdgeInsets.only(right: 16),
+              child: Tooltip(
+                message: session.platform.label,
+                child: PlatformMark(platform: session.platform, size: 28),
+              ),
+            ),
           if (!widget.picking)
             IconButton(
               key: const Key('browser-download-manager'),
@@ -3658,10 +3747,30 @@ class _BrowserPageState extends State<BrowserPage> {
                     size: 21,
                   ),
                   onPressed: () async {
-                    final result = await busy(
-                      context,
-                      () => widget.services.favorites.toggleShare(session),
-                    );
+                    final source = session, revision = accountRevision;
+                    var folderId = '';
+                    if (!saved) {
+                      final selected = await chooseCloudFavoriteFolder(
+                        context,
+                        widget.services.favorites,
+                        resourceName: source.title,
+                        title: '收藏分享链接',
+                        confirmLabel: '收藏',
+                      );
+                      if (selected == null || !context.mounted) return;
+                      folderId = selected;
+                    }
+                    final result = await busy(context, () async {
+                      require(
+                        session == source && accountRevision == revision,
+                        '来源账号或目录已变化，请重新选择',
+                      );
+                      _checkAccount();
+                      return widget.services.favorites.toggleShare(
+                        source,
+                        folderId: folderId,
+                      );
+                    });
                     if (!context.mounted || result == null) return;
                     message(
                       context,
@@ -4042,102 +4151,4 @@ class _BrowserPageState extends State<BrowserPage> {
       ),
     );
   }
-}
-
-class _ShareOptionsDialog extends StatefulWidget {
-  const _ShareOptionsDialog(this.files, this.platform);
-  final List<CloudFile> files;
-  final CloudPlatform platform;
-  @override
-  State<_ShareOptionsDialog> createState() => _ShareOptionsDialogState();
-}
-
-class _ShareOptionsDialogState extends State<_ShareOptionsDialog> {
-  late final title = TextEditingController(
-    text: widget.files.length == 1
-        ? widget.files.first.name
-        : '${widget.files.first.name} 等 ${widget.files.length} 项',
-  );
-  final passcode = TextEditingController();
-  bool get usesDefaultShare =>
-      {CloudPlatform.lanzou, CloudPlatform.ctfile}.contains(widget.platform);
-  late int days = usesDefaultShare ? 0 : 7;
-  @override
-  void dispose() {
-    title.dispose();
-    passcode.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('创建分享'),
-    content: SizedBox(
-      width: 380,
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: title,
-              decoration: const InputDecoration(labelText: '分享标题'),
-            ),
-            const SizedBox(height: 16),
-            DropdownButtonFormField<int>(
-              initialValue: days,
-              decoration: const InputDecoration(labelText: '有效期'),
-              items: [
-                if (!usesDefaultShare) ...[
-                  const DropdownMenuItem(value: 1, child: Text('1 天')),
-                  const DropdownMenuItem(value: 7, child: Text('7 天')),
-                  if (widget.platform != CloudPlatform.tianyi)
-                    const DropdownMenuItem(value: 30, child: Text('30 天')),
-                ],
-                const DropdownMenuItem(value: 0, child: Text('永久')),
-              ],
-              onChanged: usesDefaultShare ? null : (v) => days = v ?? 7,
-            ),
-            const SizedBox(height: 16),
-            if (widget.platform == CloudPlatform.ctfile)
-              const Text('提取码沿用城通账号的默认设置，可在官网修改。一次可分享一个文件或文件夹。')
-            else if (widget.platform == CloudPlatform.c139)
-              const Text('提取码由移动云盘自动生成')
-            else if (widget.platform == CloudPlatform.tianyi)
-              const Text('访问码由天翼云盘自动生成')
-            else
-              TextField(
-                controller: passcode,
-                decoration: InputDecoration(
-                  labelText: widget.platform == CloudPlatform.baidu
-                      ? '提取码（留空自动生成）'
-                      : '提取码（可选）',
-                  helperText: widget.platform == CloudPlatform.baidu
-                      ? '4 位字母或数字'
-                      : null,
-                ),
-              ),
-          ],
-        ),
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
-      ),
-      TextButton(
-        onPressed: () => Navigator.pop(
-          context,
-          ShareOptions(
-            title.text.trim(),
-            expiryDays: days == 0 ? null : days,
-            passcode: passcode.text.trim().isEmpty
-                ? null
-                : passcode.text.trim(),
-          ),
-        ),
-        child: const Text('创建'),
-      ),
-    ],
-  );
 }

@@ -152,6 +152,7 @@ class PlaybackPreferences {
     this.segmentSizeMiB = 4,
     this.hardwareAcceleration = true,
     this.decoderCompatibility = false,
+    this.automaticRenderQuality = true,
     this.skipIntroSeconds = 0,
     this.skipOutroSeconds = 0,
   });
@@ -168,6 +169,7 @@ class PlaybackPreferences {
                 : subtitleBackgroundColor);
   final bool autoNext, autoRotate, resume, subtitles, hardwareAcceleration;
   final bool decoderCompatibility;
+  final bool automaticRenderQuality;
   final PlaybackFit fit;
   final double aspectRatio;
   final double videoScale,
@@ -247,6 +249,7 @@ class PlaybackPreferences {
     segmentSizeMiB: value.integer('segmentSizeMiB', 4).clamp(1, 16),
     hardwareAcceleration: value.boolean('hardwareAcceleration', true),
     decoderCompatibility: value.boolean('decoderCompatibility'),
+    automaticRenderQuality: value.boolean('automaticRenderQuality', true),
     skipIntroSeconds: value.integer('skipIntroSeconds').clamp(0, 600),
     skipOutroSeconds: value.integer('skipOutroSeconds').clamp(0, 600),
     subtitleSize: finiteRange(
@@ -349,6 +352,7 @@ class PlaybackPreferences {
     'segmentSizeMiB': segmentSizeMiB,
     'hardwareAcceleration': hardwareAcceleration,
     'decoderCompatibility': decoderCompatibility,
+    'automaticRenderQuality': automaticRenderQuality,
     'skipIntroSeconds': skipIntroSeconds,
     'skipOutroSeconds': skipOutroSeconds,
   };
@@ -386,6 +390,7 @@ class PlaybackPreferences {
     int? segmentSizeMiB,
     bool? hardwareAcceleration,
     bool? decoderCompatibility,
+    bool? automaticRenderQuality,
     int? skipIntroSeconds,
     int? skipOutroSeconds,
   }) => PlaybackPreferences.fromJson({
@@ -425,6 +430,8 @@ class PlaybackPreferences {
     'segmentSizeMiB': segmentSizeMiB ?? this.segmentSizeMiB,
     'hardwareAcceleration': hardwareAcceleration ?? this.hardwareAcceleration,
     'decoderCompatibility': decoderCompatibility ?? this.decoderCompatibility,
+    'automaticRenderQuality':
+        automaticRenderQuality ?? this.automaticRenderQuality,
     'skipIntroSeconds': skipIntroSeconds ?? this.skipIntroSeconds,
     'skipOutroSeconds': skipOutroSeconds ?? this.skipOutroSeconds,
   });

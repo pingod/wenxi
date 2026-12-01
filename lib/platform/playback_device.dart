@@ -14,6 +14,7 @@ import 'macos_external_player.dart';
 import 'windows_external_player.dart';
 
 abstract class PlaybackDevice extends ChangeNotifier {
+  TargetPlatform get targetPlatform => defaultTargetPlatform;
   bool get isTelevision => false;
   bool get supportsOrientation => false;
 
@@ -88,6 +89,8 @@ class NativePlaybackDevice extends PlaybackDevice with WidgetsBindingObserver {
   final _macosPlayer = MacOSExternalPlayer();
   final _linuxPlayer = LinuxExternalPlayer();
   final TargetPlatform _platform;
+  @override
+  TargetPlatform get targetPlatform => _platform;
   bool get _android => _platform == TargetPlatform.android;
   bool get _ios => _platform == TargetPlatform.iOS;
   bool get _mobile => _android || _ios;

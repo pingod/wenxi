@@ -9,6 +9,7 @@ import '../domain/torrent.dart';
 import '../playback/playback_controller.dart';
 import '../playback/torrent_playback.dart';
 import 'common.dart';
+import 'download_location_picker.dart';
 import 'loading_indicator.dart';
 import 'player_page.dart';
 import 'torrent_file_tree.dart';
@@ -24,11 +25,16 @@ class TorrentPage extends StatefulWidget {
 class _TorrentPageState extends State<TorrentPage> {
   late TorrentSession session;
   final selected = <int>{};
-  final _filesScroll = ScrollController();
-  final _collapsed = <String>{};
+  final _filesScroll = ScrollController(keepScrollOffset: false);
+  final _directoryTrail = <TorrentFileNode>[];
+  final _directoryOffsets = <String, double>{};
   TorrentFileTree? _tree;
   bool _initialized = false, _adding = false, _playing = false;
+  bool _choosingLocation = false;
   String _error = '';
+  late var _location = DownloadDestinationSelection(
+    widget.services.settings.destination,
+  );
   @override
   void initState() {
     super.initState();
@@ -69,6 +75,7 @@ class _TorrentPageState extends State<TorrentPage> {
       final ids = await widget.services.downloads.enqueueTorrent(
         session.info!,
         selected.toList()..sort(),
+        location: _location,
       );
       if (!mounted) return;
       message(
@@ -108,9 +115,14 @@ class _TorrentPageState extends State<TorrentPage> {
               '${widget.services.cacheDirectory.path}/playback-subtitles',
             ),
             onDownload: (source) async {
+              final location = await chooseDownloadLocation(
+                context,
+                widget.services,
+              );
+              if (location == null) throw const DownloadConfirmationCancelled();
               await widget.services.downloads.enqueueTorrent(info, [
                 source.torrent!.integer('index'),
-              ]);
+              ], location: location);
             },
           ),
         ),
@@ -127,15 +139,51 @@ class _TorrentPageState extends State<TorrentPage> {
     }
   }
 
+  TorrentFileNode? get _directory => _directoryTrail.lastOrNull ?? _tree?.root;
+
+  void _navigate(List<TorrentFileNode> trail) {
+    if (_adding) return;
+    if (_filesScroll.hasClients) {
+      _directoryOffsets[_directory!.path] = _filesScroll.offset;
+      _filesScroll.jumpTo(0);
+    }
+    setState(() {
+      _directoryTrail
+        ..clear()
+        ..addAll(trail);
+    });
+    final path = _directory!.path;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _directory?.path != path || !_filesScroll.hasClients) {
+        return;
+      }
+      _filesScroll.jumpTo(
+        (_directoryOffsets[path] ?? 0).clamp(
+          0,
+          _filesScroll.position.maxScrollExtent,
+        ),
+      );
+    });
+  }
+
+  void _up() {
+    if (_directoryTrail.isNotEmpty) {
+      _navigate(_directoryTrail.take(_directoryTrail.length - 1).toList());
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final info = session.info;
-    final rows = _tree?.visible(_collapsed) ?? [];
+    final rows = _directory?.children ?? <TorrentFileNode>[];
     final rowIndices = {
-      for (var i = 0; i < rows.length; i++) _nodeKey(rows[i].node): i,
+      for (var i = 0; i < rows.length; i++) _nodeKey(rows[i]): i,
     };
     return PopScope(
-      canPop: !_adding,
+      canPop: !_adding && _directoryTrail.isEmpty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && !_adding) _up();
+      },
       child: PageFrame(
         title: 'BT 文件解析',
         child: info == null
@@ -161,7 +209,8 @@ class _TorrentPageState extends State<TorrentPage> {
                             setState(() {
                               _initialized = false;
                               _tree = null;
-                              _collapsed.clear();
+                              _directoryTrail.clear();
+                              _directoryOffsets.clear();
                               selected.clear();
                               _start();
                             });
@@ -227,25 +276,6 @@ class _TorrentPageState extends State<TorrentPage> {
                             : () => setState(selected.clear),
                         child: const Text('清空选择'),
                       ),
-                      if (_tree!.root.folders.isNotEmpty)
-                        TextButton(
-                          style: _selectionButtonStyle,
-                          onPressed: () => setState(() {
-                            if (_collapsed.isEmpty) {
-                              void collapse(TorrentFileNode node) {
-                                for (final folder in node.folders.values) {
-                                  _collapsed.add(folder.path);
-                                  collapse(folder);
-                                }
-                              }
-
-                              collapse(_tree!.root);
-                            } else {
-                              _collapsed.clear();
-                            }
-                          }),
-                          child: Text(_collapsed.isEmpty ? '收起文件夹' : '展开文件夹'),
-                        ),
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         child: Text(
@@ -256,6 +286,44 @@ class _TorrentPageState extends State<TorrentPage> {
                           ),
                         ),
                       ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      IconButton(
+                        key: const Key('torrent-up'),
+                        tooltip: '返回上一级',
+                        onPressed: _adding || _directoryTrail.isEmpty
+                            ? null
+                            : _up,
+                        icon: const Icon(
+                          CupertinoIcons.arrow_turn_up_left,
+                          size: 20,
+                        ),
+                      ),
+                      Expanded(
+                        child: Tooltip(
+                          message: _directory?.path ?? '',
+                          child: Text(
+                            _directoryTrail.isEmpty
+                                ? '根目录'
+                                : '根目录 / ${_directory!.path}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: secondary(context),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (_directoryTrail.length > 1)
+                        IconButton(
+                          tooltip: '返回根目录',
+                          onPressed: _adding ? null : () => _navigate([]),
+                          icon: const Icon(CupertinoIcons.house, size: 18),
+                        ),
+                      const SizedBox(width: 12),
                     ],
                   ),
                   Expanded(
@@ -272,10 +340,10 @@ class _TorrentPageState extends State<TorrentPage> {
                           itemCount: rows.length,
                           findChildIndexCallback: (key) => rowIndices[key],
                           itemBuilder: (context, index) {
-                            final row = rows[index];
-                            return row.node.directory
-                                ? _folderRow(row.node, row.depth)
-                                : _fileRow(row.node.file!, row.depth);
+                            final node = rows[index];
+                            return node.directory
+                                ? _folderRow(node)
+                                : _fileRow(node.file!);
                           },
                         ),
                       ),
@@ -295,24 +363,45 @@ class _TorrentPageState extends State<TorrentPage> {
                     top: false,
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: FilledButton.icon(
-                          key: const Key('torrent-download'),
-                          onPressed: selected.isEmpty || _adding ? null : _add,
-                          icon: const Icon(CupertinoIcons.arrow_down),
-                          label: Text(
-                            _adding
-                                ? '正在加入队列…'
-                                : MediaQuery.sizeOf(context).width < 400 &&
-                                      MediaQuery.textScalerOf(
-                                            context,
-                                          ).scale(14) >
-                                          20
-                                ? '下载 ${selected.length} 个文件'
-                                : '下载选中 ${selected.length} 个文件',
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (supportsDownloadLocationChoice)
+                            DownloadLocationField(
+                              services: widget.services,
+                              selection: _location,
+                              enabled: !_adding,
+                              compact: true,
+                              onChanged: (value) =>
+                                  setState(() => _location = value),
+                              onChoosing: (value) =>
+                                  setState(() => _choosingLocation = value),
+                            ),
+                          SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              key: const Key('torrent-download'),
+                              onPressed:
+                                  selected.isEmpty ||
+                                      _adding ||
+                                      _choosingLocation
+                                  ? null
+                                  : _add,
+                              icon: const Icon(CupertinoIcons.arrow_down),
+                              label: Text(
+                                _adding
+                                    ? '正在加入队列…'
+                                    : MediaQuery.sizeOf(context).width < 400 &&
+                                          MediaQuery.textScalerOf(
+                                                context,
+                                              ).scale(14) >
+                                              20
+                                    ? '下载 ${selected.length} 个文件'
+                                    : '下载选中 ${selected.length} 个文件',
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
                   ),
@@ -332,23 +421,20 @@ class _TorrentPageState extends State<TorrentPage> {
       ? ValueKey('torrent-folder-${node.path}')
       : ValueKey('torrent-file-${node.file!.index}');
 
-  double _indent(int depth) => (depth * 12.0).clamp(0, 48);
-
-  Widget _folderRow(TorrentFileNode node, int depth) {
+  Widget _folderRow(TorrentFileNode node) {
     final count = node.indices.where(selected.contains).length;
     final checked = count == node.indices.length
         ? true
         : count == 0
         ? false
         : null;
-    final expanded = !_collapsed.contains(node.path);
     return ListTile(
       key: _nodeKey(node),
       dense: true,
       minTileHeight: 60,
       minVerticalPadding: 6,
       horizontalTitleGap: 8,
-      contentPadding: EdgeInsets.only(left: 12 + _indent(depth), right: 12),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12),
       leading: Checkbox(
         tristate: true,
         value: checked,
@@ -365,11 +451,7 @@ class _TorrentPageState extends State<TorrentPage> {
       ),
       title: Row(
         children: [
-          Icon(
-            expanded ? CupertinoIcons.folder_open : CupertinoIcons.folder,
-            size: 20,
-            color: themeAccent(context),
-          ),
+          Icon(CupertinoIcons.folder, size: 20, color: themeAccent(context)),
           const SizedBox(width: 8),
           Expanded(
             child: Tooltip(
@@ -394,27 +476,21 @@ class _TorrentPageState extends State<TorrentPage> {
         style: TextStyle(fontSize: 12, color: secondary(context)),
       ),
       trailing: Icon(
-        expanded ? CupertinoIcons.chevron_down : CupertinoIcons.chevron_right,
+        CupertinoIcons.chevron_right,
         size: 14,
         color: secondary(context),
       ),
-      onTap: () => setState(() {
-        if (expanded) {
-          _collapsed.add(node.path);
-        } else {
-          _collapsed.remove(node.path);
-        }
-      }),
+      onTap: _adding ? null : () => _navigate([..._directoryTrail, node]),
     );
   }
 
-  Widget _fileRow(TorrentFile file, int depth) => CheckboxListTile(
+  Widget _fileRow(TorrentFile file) => CheckboxListTile(
     key: ValueKey('torrent-file-${file.index}'),
     dense: true,
     minTileHeight: 60,
     minVerticalPadding: 6,
     horizontalTitleGap: 8,
-    contentPadding: EdgeInsets.only(left: 12 + _indent(depth), right: 12),
+    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
     value: selected.contains(file.index),
     onChanged: _adding
         ? null
@@ -436,30 +512,9 @@ class _TorrentPageState extends State<TorrentPage> {
         style: const TextStyle(fontSize: 14, height: 1.3),
       ),
     ),
-    subtitle: Padding(
-      padding: const EdgeInsets.only(top: 3),
-      child: Row(
-        children: [
-          Text(
-            formatBytes(file.size),
-            style: TextStyle(fontSize: 12, color: secondary(context)),
-          ),
-          if (file.directory.isNotEmpty) ...[
-            Text(
-              ' · ',
-              style: TextStyle(fontSize: 12, color: secondary(context)),
-            ),
-            Expanded(
-              child: Text(
-                file.directory,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12, color: secondary(context)),
-              ),
-            ),
-          ],
-        ],
-      ),
+    subtitle: Text(
+      formatBytes(file.size),
+      style: TextStyle(fontSize: 12, color: secondary(context)),
     ),
     controlAffinity: ListTileControlAffinity.leading,
     secondary: file.playable

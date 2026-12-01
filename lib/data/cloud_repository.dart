@@ -8,6 +8,7 @@ import '../domain/baidu_share_route.dart';
 import '../domain/public_share_route.dart';
 import '../domain/quark_share_transfer.dart';
 import '../platform/quark_transfer_device.dart';
+import '../platform/file_access.dart' show safeFileName;
 import '../domain/uploads.dart';
 import '../domain/rapid_transfer.dart';
 import '../domain/auth.dart';
@@ -30,6 +31,7 @@ import 'providers/ctfile.dart';
 import 'providers/feijipan.dart';
 import 'providers/pikpak.dart';
 import 'providers/github.dart';
+import 'providers/webdav.dart';
 import 'providers/quark.dart';
 import 'providers/uc.dart';
 import 'providers/pan123.dart';
@@ -84,6 +86,7 @@ class CloudRepository {
       hub: parserHub,
     );
     connectors = {
+      CloudPlatform.webdav: WebDavConnector(),
       CloudPlatform.github: GitHubConnector(
         http,
         acceleration: githubAcceleration,
@@ -911,7 +914,7 @@ class CloudRepository {
           : vault.credential(session.platform);
       return DownloadSpec(
         url: '',
-        fileName: file.name,
+        fileName: file.displayName,
         expectedSize: session.platform.exactFileSize ? file.size : 0,
         profile: PublicShareRoute.uses(session)
             ? PublicShareRoute.profile(session.platform)
@@ -932,7 +935,26 @@ class CloudRepository {
 
   /// Cross-cloud tasks keep the source account selected at enqueue time.
   Future<DownloadSpec> prepareTransfer(BrowseSession session, CloudFile file) =>
-      _prepare(session, file, playback: false);
+      withSession(session, () {
+        if (session.mode != BrowseMode.share ||
+            !{
+              CloudPlatform.quark,
+              CloudPlatform.uc,
+            }.contains(session.platform)) {
+          return _prepare(session, file, playback: false);
+        }
+        final bound = bindSession(session);
+        final revision = vault.credential(session.platform)?.updatedAt;
+        // A queued entry keeps its original file token, even after the batch
+        // reopens its share. Renew the session and file together just before
+        // downloading, under the queued account and the existing read budget.
+        return _prepareReads(bound, revision, () async {
+          final restored = await restoreOrigin(
+            DownloadOrigin(bound, file, revision),
+          );
+          return _prepare(restored.session, restored.file, playback: false);
+        });
+      });
 
   Future<DownloadSpec> preparePlayback(BrowseSession session, CloudFile file) =>
       _prepare(session, file, playback: true);
@@ -1336,7 +1358,8 @@ class CloudRepository {
       }
       final id = directoryId(session, file);
       if (!visited.add(id)) return;
-      final next = relative.isEmpty ? file.name : '$relative/${file.name}';
+      final directory = safeFileName(file.displayName);
+      final next = relative.isEmpty ? directory : '$relative/$directory';
       for (final child in await list(session, id)) {
         await walk(child, next, depth + 1);
       }

@@ -3,6 +3,15 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Package targets (Android is ARM64; Windows is x64)'
+        type: choice
+        default: all
+        options:
+          - all
+          - android
+          - android-windows
 permissions:
   contents: read
 concurrency:
@@ -35,7 +44,9 @@ jobs:
     # secrets for Android, Windows and macOS. Forks publish the Linux job below
     # and reuse these upstream installers.
     if: ${{ github.repository == 'z7786/wenxi' }}
-    runs-on: ${{ matrix.runner }}
+    # macOS needs its own runner; upstream's Android/Windows targets stay on
+    # the Windows runner that carries the signing and packaging tools.
+    runs-on: ${{ matrix.target == 'macos' && 'macos-15' || 'windows-2022' }}
     environment: release
     permissions:
       contents: read
@@ -44,11 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: android, runner: windows-2022 }
-          - { target: windows, runner: windows-2022 }
-          - { target: windows-arm64, runner: windows-2022 }
-          - { target: macos, runner: macos-15 }
+        target: ${{ fromJSON(inputs.targets == 'android' && '["android"]' || inputs.targets == 'android-windows' && '["android", "windows"]' || '["android", "windows", "windows-arm64", "macos"]') }}
     env:
       PUB_HOSTED_URL: https://pub.dev
       FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
@@ -158,6 +165,11 @@ jobs:
           ./tool/build-macos.sh --build-config config/build.community.json
           python3 tool/package-release.py --platform macos
           shasum -a 256 .local/release-assets/*.zip | tee .local/release-assets/SHA256SUMS-macos.txt
+      - name: Generate release asset checksums
+        if: matrix.target != 'macos'
+        run: |
+          python tool/package-release.py --checksums
+          if ($LASTEXITCODE -ne 0) { throw 'Release checksum generation failed.' }
       - name: Save only release assets
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -166,6 +178,7 @@ jobs:
             .local/release-assets/*.apk
             .local/release-assets/*.exe
             .local/release-assets/*.zip
+            .local/release-assets/SHA256SUMS.txt
           include-hidden-files: true
           if-no-files-found: error
           compression-level: 0

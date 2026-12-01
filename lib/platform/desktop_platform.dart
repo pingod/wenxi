@@ -28,7 +28,10 @@ String desktopHelperName() =>
 /// Resolves the bundled helper for the platforms whose app bundle layout is
 /// known to the release tooling.
 String desktopDownloadExecutable(String executable, String platform) {
-  require({'windows', 'macos'}.contains(platform), '当前系统不支持桌面下载组件');
+  require(
+    {'windows', 'macos', 'linux'}.contains(platform),
+    '当前系统不支持桌面下载组件',
+  );
   final paths = platform == 'windows' ? p.windows : p.posix;
   return paths.join(
     paths.dirname(executable),

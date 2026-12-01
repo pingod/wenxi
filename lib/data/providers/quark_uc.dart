@@ -403,7 +403,9 @@ class QuarkUcConnector extends CloudConnector {
           );
           return DownloadSpec(
             url: direct,
-            fileName: item.str('file_name').ifEmpty(file.name),
+            fileName: quark
+                ? unescapeDisplayName(item.str('file_name').ifEmpty(file.name))
+                : item.str('file_name').ifEmpty(file.name),
             expectedSize: item.integer('size', file.size),
             checksumType: checksum.isEmpty ? file.hashType : 'md5',
             checksumValue: checksum.isEmpty ? file.hashValue : checksum,

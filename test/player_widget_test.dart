@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:asterlink/data/playback_store.dart';
+import 'package:asterlink/data/external_player_history.dart';
 import 'dart:convert';
 import 'package:asterlink/playback/playback_state.dart';
+import 'package:asterlink/playback/subtitle_matching.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -19,6 +21,7 @@ import 'package:asterlink/ui/player_theme.dart';
 import 'package:asterlink/platform/player_screenshot.dart';
 import 'package:asterlink/platform/windows_external_player.dart';
 import 'package:asterlink/playback/playback_sleep_timer.dart';
+import 'package:asterlink/playback/playback_runtime.dart';
 import 'package:asterlink/ui/subtitle_appearance.dart';
 import 'package:asterlink/core/json.dart';
 import 'package:asterlink/playback/external_stream.dart';
@@ -39,7 +42,14 @@ class _WindowsPlayerDevice extends FakePlaybackDevice {
     supportsExternalPlayer = true;
   }
   @override
+  TargetPlatform get targetPlatform => TargetPlatform.windows;
+  @override
   final windowsExternalPlayer = WindowsExternalPlayer();
+}
+
+class _MacPlayerDevice extends _WindowsPlayerDevice {
+  @override
+  TargetPlatform get targetPlatform => TargetPlatform.macOS;
 }
 
 class _CappedSystemVolumeDevice extends FakePlaybackDevice {
@@ -75,10 +85,14 @@ class _SlowProgressStore extends PlaybackStore {
   Future<void>? barrier;
   int saves = 0;
   @override
-  Future<void> save(String key, PlaybackBookmark bookmark) async {
+  Future<void> save(
+    String key,
+    PlaybackBookmark bookmark, {
+    bool touch = false,
+  }) async {
     saves++;
     await barrier;
-    await super.save(key, bookmark);
+    await super.save(key, bookmark, touch: touch);
   }
 }
 
@@ -244,6 +258,45 @@ void main() {
     await tester.ensureVisible(action);
     await tap(tester, action);
   }
+
+  testWidgets(
+    'player runtime failure offers retry, external player and download',
+    (tester) async {
+      var starts = 0;
+      final runtime = PlaybackRuntime(
+        initialize: () {
+          if (++starts == 1) throw StateError('missing library');
+          return Future.value();
+        },
+      );
+      final fixture = PlaybackFixture(
+        initializePlayback: runtime.ensureInitialized,
+      );
+      final page = await render(
+        tester,
+        size: const Size(320, 640),
+        suppliedFixture: fixture,
+        downloadAvailable: true,
+        settle: false,
+      );
+      await tester.pumpAndSettle();
+      expect(fixture.controller.playbackRuntimeFailed, isTrue);
+      expect(find.text('重试播放器'), findsOneWidget);
+      expect(find.text('外部播放器'), findsOneWidget);
+      expect(find.text('下载文件'), findsOneWidget);
+      expect(fixture.backends, isEmpty);
+      expect(fixture.preparations, 0);
+      expect(tester.takeException(), isNull);
+      await tap(tester, find.text('重试播放器'));
+      expect(fixture.controller.ready, isTrue);
+      expect(fixture.controller.playbackRuntimeFailed, isFalse);
+      expect(fixture.current.state.playing, isTrue);
+      expect(starts, 2);
+      await tap(tester, find.byTooltip('返回'));
+      expect(page.device.finished, isTrue);
+      expect(find.text('播放器已关闭'), findsOneWidget);
+    },
+  );
 
   testWidgets('Screen settings toggle each item and persist globally', (
     tester,
@@ -852,6 +905,140 @@ void main() {
     expect(find.byKey(const Key('player-screen-display')), findsNothing);
   });
 
+  Future<void> wheel(
+    WidgetTester tester,
+    Offset delta, {
+    Offset? position,
+    PointerDeviceKind kind = PointerDeviceKind.mouse,
+  }) => tester.sendEventToBinding(
+    PointerScrollEvent(
+      position:
+          position ??
+          tester.getCenter(find.byKey(const Key('player-gesture-surface'))),
+      scrollDelta: delta,
+      kind: kind,
+    ),
+  );
+
+  testWidgets(
+    'Desktop wheel adjusts volume in five percent steps with HUD and persistence',
+    (tester) async {
+      final page = await render(tester, size: const Size(1280, 800));
+      final controller = page.fixture.controller;
+      await controller.setVolume(50);
+      await wheel(tester, const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 55);
+      expect(find.text('音量 55%'), findsOneWidget);
+      expect(page.fixture.history.preferences.volume, 55);
+      await wheel(tester, const Offset(0, 120));
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 50);
+      // Rapid scrolls must accumulate, without waiting for a UI rebuild.
+      for (var i = 0; i < 3; i++) {
+        await wheel(tester, const Offset(0, -120));
+      }
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 65);
+      expect(page.fixture.history.preferences.volume, 65);
+      await controller.setVolume(98);
+      await wheel(tester, const Offset(0, -120));
+      await wheel(tester, const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 100);
+      expect(find.text('音量 100%'), findsOneWidget);
+      await controller.setVolume(2);
+      await wheel(tester, const Offset(0, 120));
+      await wheel(tester, const Offset(0, 120));
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 0);
+      expect(page.fixture.history.preferences.volume, 0);
+      expect(find.text('音量 0%'), findsOneWidget);
+      // Hidden controls and fullscreen keep the video gesture surface active.
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+      await tester.pumpAndSettle();
+      await wheel(tester, const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(page.device.calls, contains('fullscreen:true'));
+      expect(controller.state.volume, 5);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 10);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+      TargetPlatform.linux,
+    }),
+  );
+
+  testWidgets(
+    'Desktop wheel leaves panel scrolling, locked controls and horizontal input alone',
+    (tester) async {
+      final page = await render(tester, size: const Size(1280, 800));
+      final controller = page.fixture.controller;
+      await controller.setVolume(50);
+      await wheel(tester, const Offset(100, 0));
+      await wheel(tester, const Offset(100, 1));
+      await wheel(tester, const Offset(0, -120), kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 50);
+      await tap(tester, find.byKey(const Key('player-lock')));
+      await wheel(tester, const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 50);
+      await tap(tester, find.byKey(const Key('player-unlock')));
+      await tap(tester, find.byKey(const Key('player-more')));
+      final scrollable = find
+          .descendant(
+            of: find.byKey(const Key('player-panel')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final scroll = tester.state<ScrollableState>(scrollable).position;
+      final before = scroll.pixels;
+      await wheel(
+        tester,
+        const Offset(0, 180),
+        position: tester.getCenter(scrollable),
+      );
+      await tester.pumpAndSettle();
+      expect(scroll.pixels, greaterThan(before));
+      expect(controller.state.volume, 50);
+      // The exposed video beside the modal also must not adjust volume.
+      await wheel(
+        tester,
+        const Offset(0, -120),
+        position: const Offset(200, 300),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 50);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      await wheel(tester, const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(controller.state.volume, 55);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
+    'Mobile playback does not use desktop wheel volume shortcuts',
+    (tester) async {
+      final page = await render(tester);
+      await page.fixture.controller.setVolume(50);
+      await wheel(tester, const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(page.fixture.controller.state.volume, 50);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
+
   testWidgets(
     'Windows punctuation adjusts rate and middle mouse toggles fullscreen',
     (tester) async {
@@ -1219,10 +1406,10 @@ void main() {
       final gesture = await tester.startGesture(const Offset(196, 300));
       await tester.pump(const Duration(milliseconds: 700));
       expect(backend.state.rate, 2.75);
-      await gesture.moveBy(const Offset(96, 0));
+      await gesture.moveBy(const Offset(48, 0));
       await tester.pump();
       expect(backend.state.rate, 3.75);
-      await gesture.moveBy(const Offset(-144, 0));
+      await gesture.moveBy(const Offset(-72, 0));
       await tester.pump();
       expect(backend.state.rate, 2.25);
       expect(backend.state.position, position);
@@ -1283,6 +1470,181 @@ void main() {
       expect(page.fixture.current.state.playing, isTrue);
     },
   );
+
+  for (final opened in [true, false]) {
+    testWidgets(
+      'Legacy Android default is ignored and each external launch is manual: opened=$opened',
+      (tester) async {
+        final fixture = PlaybackFixture(
+          externalStreamFactory: _FixtureExternalStream.new,
+        );
+        await fixture.store.change((draft) {
+          draft['defaultVideoPlayers'] = {
+            'android': 'fixture.player/PlayerActivity',
+          };
+        });
+        final device = FakePlaybackDevice()..supportsExternalPlayer = true;
+        device.externalPlayer = (url, title, _) async {
+          expect(url, startsWith('http://127.0.0.1:'));
+          expect(fixture.current.state.playing, isFalse);
+          return opened;
+        };
+        await render(tester, suppliedFixture: fixture, suppliedDevice: device);
+        expect(device.calls, isNot(contains('externalPlayer')));
+        expect(fixture.current.state.playing, isTrue);
+        await openMenuAction(
+          tester,
+          find.byKey(const Key('player-external-player')),
+        );
+        expect(fixture.controller.playingExternally, opened);
+        expect(fixture.current.state.playing, !opened);
+        expect(fixture.leases.values.single, opened ? 2 : 1);
+        await fixture.controller.load(1);
+        await tester.pumpAndSettle();
+        expect(fixture.current.state.playing, isTrue);
+        expect(fixture.controller.playingExternally, isFalse);
+        expect(
+          device.calls.where((call) => call == 'externalPlayer'),
+          hasLength(1),
+        );
+        await openMenuAction(
+          tester,
+          find.byKey(const Key('player-external-player')),
+        );
+        expect(
+          device.calls.where((call) => call == 'externalPlayer'),
+          hasLength(2),
+        );
+      },
+    );
+  }
+
+  testWidgets(
+    'Failed manual player launch after backgrounding leaves internal playback paused',
+    (tester) async {
+      final fixture = PlaybackFixture(
+        externalStreamFactory: _FixtureExternalStream.new,
+      );
+      final launching = Completer<bool>();
+      final device = FakePlaybackDevice()..supportsExternalPlayer = true;
+      device.externalPlayer = (_, _, _) => launching.future;
+      await render(tester, suppliedFixture: fixture, suppliedDevice: device);
+      final playsBeforeLaunch = fixture.current.plays;
+      await openMenuAction(
+        tester,
+        find.byKey(const Key('player-external-player')),
+      );
+      expect(device.calls, contains('externalPlayer'));
+      expect(fixture.current.state.playing, isFalse);
+      try {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump();
+        launching.complete(false);
+        await tester.pumpAndSettle();
+        expect(fixture.controller.playingExternally, isFalse);
+        expect(fixture.current.state.playing, isFalse);
+        expect(fixture.current.plays, playsBeforeLaunch);
+        expect(fixture.leases.values.single, 1);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!launching.isCompleted) launching.complete(false);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      }
+    },
+  );
+
+  testWidgets(
+    'Runtime failure waits for manual external playback even with a legacy default',
+    (tester) async {
+      final fixture = PlaybackFixture(
+        initializePlayback: () async =>
+            throw const PlaybackRuntimeUnavailable(),
+        externalStreamFactory: _FixtureExternalStream.new,
+      );
+      await fixture.store.change((draft) {
+        draft['defaultVideoPlayers'] = {
+          'android': 'fixture.player/PlayerActivity',
+        };
+      });
+      final device = FakePlaybackDevice()..supportsExternalPlayer = true;
+      device.externalPlayer = (url, _, _) async {
+        expect(fixture.controller.playbackRuntimeFailed, isTrue);
+        expect(fixture.backends, isEmpty);
+        expect(url, startsWith('http://127.0.0.1:'));
+        return true;
+      };
+      var downloads = 0;
+      await render(
+        tester,
+        suppliedFixture: fixture,
+        suppliedDevice: device,
+        downloadAvailable: true,
+        onDownload: () => downloads++,
+        settle: false,
+      );
+      await tester.pumpAndSettle();
+      expect(device.calls, isNot(contains('externalPlayer')));
+      expect(fixture.preparations, 0);
+      expect(find.text('外部播放器'), findsOneWidget);
+      await tap(tester, find.text('下载文件'));
+      expect(downloads, 1);
+      await tap(tester, find.text('外部播放器'));
+      expect(
+        device.calls.where((call) => call == 'externalPlayer'),
+        hasLength(1),
+      );
+      expect(fixture.controller.playingExternally, isTrue);
+      expect(fixture.backends, isEmpty);
+      // The download owns its source; external playback owns a separate one.
+      expect(fixture.leases.values, hasLength(2));
+      expect(fixture.leases.values, everyElement(1));
+    },
+  );
+
+  for (final (platform, player, makeDevice) in [
+    ('windows', 'C:/Players/recent.exe', _WindowsPlayerDevice.new),
+    ('macos', '/Applications/Recent.app', _MacPlayerDevice.new),
+  ]) {
+    testWidgets(
+      '$platform ignores a legacy default and offers recent players on manual request',
+      (tester) async {
+        final fixture = PlaybackFixture(
+          externalStreamFactory: _FixtureExternalStream.new,
+        );
+        await fixture.store.change((draft) {
+          draft['defaultVideoPlayers'] = {platform: player};
+        });
+        await ExternalPlayerHistory(
+          fixture.store,
+        ).used(player, platform: platform);
+        final device = makeDevice();
+        device.externalPlayer = (_, _, _) async {
+          expect(device.windowsExternalPlayer!.executable, player);
+          expect(fixture.current.state.playing, isFalse);
+          return true;
+        };
+        await render(
+          tester,
+          size: const Size(1200, 760),
+          suppliedFixture: fixture,
+          suppliedDevice: device,
+        );
+        expect(device.calls, isNot(contains('externalPlayer')));
+        expect(fixture.current.state.playing, isTrue);
+        await openMenuAction(
+          tester,
+          find.byKey(const Key('player-external-player')),
+        );
+        expect(find.text('选择外部播放器'), findsOneWidget);
+        expect(device.calls, isNot(contains('externalPlayer')));
+        await tap(tester, find.byKey(ValueKey('external-player-$player')));
+        expect(fixture.controller.playingExternally, isTrue);
+        expect(fixture.current.state.playing, isFalse);
+      },
+    );
+  }
 
   testWidgets(
     'External player is also reachable by name in playback settings',
@@ -3550,6 +3912,121 @@ void main() {
     expect(find.byKey(const Key('player-unlock')).hitTestable(), findsNothing);
   });
 
+  for (final size in [const Size(393, 864), const Size(844, 390)]) {
+    testWidgets(
+      'Short boost slides change rate in one frame and ignore hand jitter at $size',
+      (tester) async {
+        final page = await render(tester, size: size);
+        final backend = page.fixture.current;
+        final gesture = await tester.startGesture(
+          Offset(size.width / 2, size.height * .35),
+        );
+        await tester.pump(const Duration(milliseconds: 700));
+        expect(backend.state.rate, 2);
+        final writes = backend.rates.length;
+        for (final dx in [3.0, -4.0, 3.0, -2.0]) {
+          await gesture.moveBy(Offset(dx, 0));
+          await tester.pump();
+        }
+        expect(backend.state.rate, 2);
+        expect(backend.rates.length, writes);
+        // Short, continuous movement should not need the old 48 px travel.
+        for (var i = 0; i < 3; i++) {
+          await gesture.moveBy(const Offset(8, 1));
+          await tester.pump();
+        }
+        expect(backend.state.rate, 2.5);
+        await gesture.moveBy(const Offset(12, 0));
+        await tester.pump();
+        expect(backend.state.rate, 2.5);
+        await gesture.moveBy(const Offset(-24, 0));
+        await tester.pump();
+        expect(backend.state.rate, 2);
+        await gesture.moveBy(const Offset(-24, 0));
+        await tester.pump();
+        expect(backend.state.rate, 1.5);
+        await gesture.up();
+        await tester.pump();
+        expect(backend.state.rate, 1);
+        expect(backend.seeks, isEmpty);
+      },
+    );
+  }
+
+  for (final startRate in [2.0, 2.75]) {
+    testWidgets(
+      'Boost reverses promptly after reaching either limit from $startRate',
+      (tester) async {
+        final page = await render(tester);
+        final controller = page.fixture.controller;
+        final backend = page.fixture.current;
+        await controller.updatePreferences(
+          controller.preferences.copyWith(boostRate: startRate),
+        );
+        await tester.pump();
+        final gesture = await tester.startGesture(const Offset(196, 300));
+        await tester.pump(const Duration(milliseconds: 700));
+        await gesture.moveBy(const Offset(140, 0));
+        await tester.pump();
+        expect(backend.state.rate, 4);
+        await gesture.moveBy(const Offset(12, 0));
+        await tester.pump();
+        await gesture.moveBy(const Offset(-24, 0));
+        await tester.pump();
+        expect(backend.state.rate, startRate == 2 ? 3.5 : 3.75);
+        await gesture.moveBy(const Offset(-260, 0));
+        await tester.pump();
+        expect(backend.state.rate, 1.25);
+        await gesture.moveBy(const Offset(-12, 0));
+        await tester.pump();
+        await gesture.moveBy(const Offset(24, 0));
+        await tester.pump();
+        expect(backend.state.rate, startRate == 2 ? 1.5 : 1.75);
+        await gesture.up();
+        await tester.pump();
+        expect(backend.state.rate, 1);
+        expect(page.fixture.history.preferences.boostRate, startRate);
+      },
+    );
+  }
+
+  testWidgets(
+    'Boost slide feedback stays immediate while native rate writes are pending',
+    (tester) async {
+      final page = await render(tester);
+      final controller = page.fixture.controller;
+      final backend = page.fixture.current;
+      final barrier = Completer<void>();
+      backend.rateBarrier = barrier.future;
+      try {
+        final gesture = await tester.startGesture(const Offset(196, 300));
+        await tester.pump(const Duration(milliseconds: 700));
+        await gesture.moveBy(const Offset(24, 0));
+        await tester.pump();
+        expect(controller.effectiveRate, 2.5);
+        final selected = tester.widget<Container>(
+          find.byKey(const ValueKey('player-boost-step-10')),
+        );
+        expect(selected.decoration, isNotNull);
+        await gesture.moveBy(const Offset(24, 0));
+        await tester.pump();
+        expect(controller.effectiveRate, 3);
+        await gesture.moveBy(const Offset(-24, 0));
+        await tester.pump();
+        expect(controller.effectiveRate, 2.5);
+        await gesture.up();
+        await tester.pump();
+        expect(controller.effectiveRate, 1);
+        expect(find.byKey(const Key('player-boost-indicator')), findsNothing);
+      } finally {
+        barrier.complete();
+        await tester.pump();
+      }
+      expect(backend.state.rate, 1);
+      expect(backend.rates.where((rate) => rate > 1), [2]);
+    },
+  );
+
   testWidgets(
     'Boost indicator hides after inactivity and restarts only when the rate changes',
     (tester) async {
@@ -3568,7 +4045,7 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       expect(page.fixture.current.state.rate, 2);
       expect(indicator, findsNothing);
-      await gesture.moveBy(const Offset(96, 0));
+      await gesture.moveBy(const Offset(48, 0));
       await tester.pump();
       expect(page.fixture.current.state.rate, 3);
       expect(
@@ -3583,7 +4060,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 1));
       expect(indicator, findsNothing);
       expect(page.fixture.current.state.rate, 3);
-      await gesture.moveBy(const Offset(48, 0));
+      await gesture.moveBy(const Offset(24, 0));
       await tester.pump();
       expect(indicator, findsOneWidget);
       expect(page.fixture.current.state.rate, 3.5);
@@ -3607,7 +4084,7 @@ void main() {
       final brightness = page.device.brightness;
       final gesture = await tester.startGesture(const Offset(196, 300));
       await tester.pump(const Duration(milliseconds: 700));
-      await gesture.moveBy(const Offset(96, -8));
+      await gesture.moveBy(const Offset(48, -8));
       await tester.pump();
       expect(backend.state.rate, 3);
       expect(controller.boostLocked, isFalse);
@@ -3658,7 +4135,7 @@ void main() {
       final page = await render(tester);
       final gesture = await tester.startGesture(const Offset(196, 300));
       await tester.pump(const Duration(milliseconds: 700));
-      await gesture.moveBy(const Offset(96, 20));
+      await gesture.moveBy(const Offset(48, 20));
       await tester.pump();
       expect(page.fixture.current.state.rate, 3);
       expect(page.fixture.controller.boostLocked, isFalse);
@@ -3753,48 +4230,128 @@ void main() {
     expect(page.fixture.leases.values.where((n) => n == 0).length, 1);
   });
 
-  testWidgets(
-    'Subtitle import reads a private copy and exit preserves the original',
-    (tester) async {
-      final original = File('test/fixtures/player-external.srt').absolute;
-      final page = await render(
-        tester,
-        chooseSubtitle: () async => XFile(original.path),
-      );
-      // File I/O uses the real clock; the serialized subtitle commands and
-      // widget frames also need the test clock to drain their microtasks.
-      Future<void> drainFileWork(bool Function() complete) async {
-        for (var attempt = 0; attempt < 100 && !complete(); attempt++) {
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 20)),
-          );
-          await tester.pump();
+  for (final gbk in [false, true]) {
+    testWidgets(
+      '${gbk ? 'GBK' : 'UTF-8'} subtitle import reads a private copy and exit preserves the original',
+      (tester) async {
+        final fixtureBytes = [
+          ...ascii.encode('1\n00:00:00,000 --> 00:00:08,000\n'),
+          0xd6,
+          0xd0,
+          0xce,
+          0xc4,
+          0xd7,
+          0xd6,
+          0xc4,
+          0xbb,
+          10,
+        ];
+        Directory? input;
+        final File original;
+        if (gbk) {
+          input = (await tester.runAsync(
+            () => Directory.systemTemp.createTemp(
+              'asterlink-player-subtitle-import-',
+            ),
+          ))!;
+          addTearDown(() => removePlayerFixture(input!));
+          original = (await tester.runAsync(
+            () => File('${input!.path}/字幕.srt').writeAsBytes(fixtureBytes),
+          ))!;
+        } else {
+          original = File('test/fixtures/player-external.srt').absolute;
         }
-        expect(complete(), isTrue);
-      }
+        final page = await render(
+          tester,
+          chooseSubtitle: () async => XFile(original.path),
+        );
+        // File I/O uses the real clock; the serialized subtitle commands and
+        // widget frames also need the test clock to drain their microtasks.
+        Future<void> drainFileWork(bool Function() complete) async {
+          for (var attempt = 0; attempt < 100 && !complete(); attempt++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump();
+          }
+          expect(complete(), isTrue);
+        }
 
-      await openSetting(tester, '字幕');
-      await tester.tap(find.text('加载字幕文件'));
-      await drainFileWork(() => page.fixture.current.state.track.subtitle.uri);
-      await tester.pumpAndSettle();
-      final staged = File.fromUri(
-        Uri.parse(page.fixture.current.state.track.subtitle.id),
+        await openSetting(tester, '字幕');
+        await tester.tap(find.text('加载字幕文件'));
+        await drainFileWork(
+          () => page.fixture.current.state.track.subtitle.uri,
+        );
+        await tester.pumpAndSettle();
+        final staged = File.fromUri(
+          Uri.parse(page.fixture.current.state.track.subtitle.id),
+        );
+        expect(staged.parent.path, page.directory.path);
+        await tester.runAsync(() async {
+          if (gbk) {
+            expect(
+              await staged.readAsString(),
+              '1\n00:00:00,000 --> 00:00:08,000\n中文字幕\n',
+            );
+            expect(await original.readAsBytes(), fixtureBytes);
+          } else {
+            expect(await staged.readAsBytes(), await original.readAsBytes());
+          }
+        });
+        await tap(tester, find.byTooltip('返回'));
+        var closed = false;
+        unawaited(page.fixture.controller.close().then((_) => closed = true));
+        await drainFileWork(() => closed);
+        await tester.pumpAndSettle();
+        expect(find.text('播放器已关闭'), findsOneWidget);
+        expect(page.device.finished, isTrue);
+        expect(await tester.runAsync(staged.exists), isFalse);
+        expect(await tester.runAsync(original.exists), isTrue);
+      },
+    );
+  }
+
+  for (final size in [const Size(393, 864), const Size(1280, 800)]) {
+    testWidgets('Cloud subtitle failure and retry remain visible at $size', (
+      tester,
+    ) async {
+      const subtitle = PlaybackSubtitle('caption', 'alternative.srt');
+      Directory? subtitles;
+      var fail = true;
+      final fixture = PlaybackFixture(
+        subtitlesFor: (_) => const [subtitle],
+        readSubtitle: (_, _, _) async {
+          if (fail) throw const AppException('无法识别字幕编码，请选择其他字幕');
+          return File(
+            '${subtitles!.path}/caption.srt',
+          ).writeAsString('1\n00:00:00,000 --> 00:00:08,000\n重试字幕\n');
+        },
       );
-      expect(staged.parent.path, page.directory.path);
-      await tester.runAsync(() async {
-        expect(await staged.readAsBytes(), await original.readAsBytes());
-      });
-      await tap(tester, find.byTooltip('返回'));
-      var closed = false;
-      unawaited(page.fixture.controller.close().then((_) => closed = true));
-      await drainFileWork(() => closed);
+      final page = await render(tester, suppliedFixture: fixture, size: size);
+      subtitles = page.directory;
+      await openSetting(tester, '字幕');
+      await tap(tester, find.text('alternative.srt'));
+      expect(find.text('字幕加载失败：无法识别字幕编码，请选择其他字幕'), findsOneWidget);
+      expect(fixture.controller.cloudSubtitleId, isNull);
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.text('字幕加载失败：无法识别字幕编码，请选择其他字幕'), findsNothing);
+      await tap(tester, find.text('alternative.srt'));
+      expect(find.text('字幕加载失败：无法识别字幕编码，请选择其他字幕'), findsOneWidget);
+      fail = false;
+      await tester.tap(find.text('alternative.srt'));
+      for (var i = 0; i < 100 && fixture.controller.subtitleLoading; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
       await tester.pumpAndSettle();
-      expect(find.text('播放器已关闭'), findsOneWidget);
-      expect(page.device.finished, isTrue);
-      expect(await tester.runAsync(staged.exists), isFalse);
-      expect(await tester.runAsync(original.exists), isTrue);
-    },
-  );
+      expect(fixture.controller.cloudSubtitleId, subtitle.id);
+      expect(find.text('已加载字幕：alternative.srt'), findsOneWidget);
+      expect(fixture.current.state.playing, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   for (final systemBack in [false, true]) {
     testWidgets(

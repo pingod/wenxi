@@ -1,7 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:asterlink/core/html_entities.dart';
+import 'package:asterlink/data/cleanup_outbox.dart';
+import 'package:asterlink/data/cloud_repository.dart';
 import 'package:asterlink/data/providers/quark_uc.dart';
+import 'package:asterlink/data/state_store.dart';
 import 'package:asterlink/domain/models.dart';
+import 'package:asterlink/domain/downloads.dart';
 import 'support.dart';
 
 const _rawEpisode =
@@ -12,6 +16,8 @@ const _displayEpisode =
     '[BDrip][1080P][X264 PCM][60FPS].mkv';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   test(
     'Filename display decodes complete entities once and preserves text',
     () {
@@ -100,6 +106,118 @@ void main() {
       expect(legacy.displayName, _rawEpisode);
       expect(legacy.toJson(), isNot(contains('displayName')));
     });
+  }
+
+  for (final returnedName in [_rawEpisode, '', '&amp;#39;.mkv']) {
+    test(
+      'Personal Quark download decodes API name once ($returnedName)',
+      () async {
+        final http = FakeHttp((request) {
+          expect(request.uri.path, endsWith('/file/download'));
+          expect(request.json['fids'], ['episode-15']);
+          return jsonResponse({
+            'status': 200,
+            'code': 0,
+            'data': [
+              {
+                'fid': 'episode-15',
+                'file_name': returnedName,
+                'download_url': 'https://cdn.example/episode',
+                'size': 4,
+              },
+            ],
+          });
+        });
+        final result = await QuarkUcConnector(CloudPlatform.quark, http)
+            .download(
+              const BrowseSession(
+                platform: CloudPlatform.quark,
+                mode: BrowseMode.personal,
+                title: 'fixture',
+                rootId: '0',
+              ),
+              const CloudFile(
+                id: 'episode-15',
+                name: _rawEpisode,
+                displayName: _displayEpisode,
+                size: 4,
+              ),
+              Credential('fixture', {'primary': 'fixture-cookie'}),
+            );
+        expect(
+          result.fileName,
+          returnedName == '&amp;#39;.mkv' ? '&#39;.mkv' : _displayEpisode,
+        );
+      },
+    );
+  }
+
+  for (final directoryName in [
+    ("A&#39;s &amp; B", "A's & B"),
+    ('A&#47;B&#92;C', 'A_B_C'),
+    ('&#46;&#46;', 'download.bin'),
+    ('&amp;#39;', '&#39;'),
+  ]) {
+    test(
+      'Folder download preserves one safe component for ${directoryName.$1}',
+      () async {
+        final store = StateStore.memory();
+        final http = FakeHttp((request) {
+          expect(request.uri.path, endsWith('/sharepage/detail'));
+          expect(request.uri.queryParameters['pdir_fid'], 'selected-folder');
+          return jsonResponse({
+            'status': 200,
+            'code': 0,
+            'data': {
+              'list': [
+                {
+                  'fid': 'episode-15',
+                  'file_name': _rawEpisode,
+                  'size': 4,
+                  'dir': false,
+                  'share_fid_token': 'file-token',
+                },
+              ],
+            },
+          });
+        });
+        final repository = CloudRepository(
+          http,
+          Vault(store),
+          CleanupOutbox(store, http),
+        );
+        const session = BrowseSession(
+          platform: CloudPlatform.quark,
+          mode: BrowseMode.share,
+          title: 'fixture',
+          rootId: '0',
+          metadata: {'shareId': 'share', 'stoken': 'share-token'},
+        );
+        final collected = await repository.collect(session, [
+          CloudFile(
+            id: 'selected-folder',
+            name: directoryName.$1,
+            displayName: unescapeDisplayName(directoryName.$1),
+            isDirectory: true,
+          ),
+        ]);
+        final (file, path) = collected.single;
+        final plan = repository
+            .planDownload(session, file)
+            .copyWith(relativePath: path);
+        expect(plan.fileName, _displayEpisode);
+        expect(plan.relativePath, directoryName.$2);
+        final restored = DownloadSpec.fromJson(plan.toJson());
+        expect(restored.fileName, _displayEpisode);
+        expect(restored.relativePath, directoryName.$2);
+        final origin = DownloadOrigin.fromJson(restored.source!);
+        expect(origin.file.name, _rawEpisode);
+        expect(origin.file.displayName, _displayEpisode);
+        expect(origin.file.id, 'episode-15');
+        expect(origin.file.parentId, 'selected-folder');
+        expect(origin.file.token, 'file-token');
+      },
+    );
   }
 
   test(

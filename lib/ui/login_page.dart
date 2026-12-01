@@ -3,6 +3,8 @@ import 'dart:io' show Platform;
 import 'dart:collection';
 import 'dart:convert';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import '../app_services.dart';
@@ -30,6 +32,7 @@ import 'cloud_login_layout.dart';
 import 'loading_indicator.dart';
 import 'native_password_login_page.dart';
 import 'github_login_page.dart';
+import 'webdav_login_page.dart';
 import 'guangya_sms_login_page.dart';
 import 'login_guide_panel.dart';
 import 'quark_login_page.dart';
@@ -170,6 +173,7 @@ class _LoginEntryPage extends StatelessWidget {
         final services = entry.services, platform = entry.platform;
         final owner = entry.owner;
         return switch (platform) {
+          CloudPlatform.webdav => WebDavLoginPage(services, accountId: owner),
           CloudPlatform.github => GitHubLoginPage(services, accountId: owner),
           CloudPlatform.xunlei ||
           CloudPlatform.ctfile ||
@@ -422,13 +426,21 @@ Future<void> accountMenu(
                 ListTile(
                   leading: const Icon(CupertinoIcons.slider_horizontal_3),
                   title: const Text('账号配置'),
-                  subtitle: const Text('查看与复制 Cookie、Token 等登录信息'),
+                  subtitle: Text(
+                    platform == CloudPlatform.webdav
+                        ? '查看服务器地址与用户名'
+                        : '查看与复制 Cookie、Token 等登录信息',
+                  ),
                   onTap: () => Navigator.pop(context, 'info'),
                 ),
                 ListTile(
                   leading: const Icon(CupertinoIcons.arrow_clockwise),
                   title: Text(
-                    platform == CloudPlatform.github ? '刷新账号信息' : '刷新账号容量',
+                    platform == CloudPlatform.webdav
+                        ? '检查连接'
+                        : platform == CloudPlatform.github
+                        ? '刷新账号信息'
+                        : '刷新账号容量',
                   ),
                   onTap: () => Navigator.pop(context, 'refresh'),
                 ),
@@ -447,7 +459,9 @@ Future<void> accountMenu(
                 ),
                 ListTile(
                   leading: const Icon(CupertinoIcons.doc_on_clipboard),
-                  title: const Text('手动填写登录信息'),
+                  title: Text(
+                    platform == CloudPlatform.webdav ? '编辑连接设置' : '手动填写登录信息',
+                  ),
                   onTap: () => Navigator.pop(context, 'manual'),
                 ),
                 if (services.vault.credentialFor(platform, accountId) != null)
@@ -520,7 +534,9 @@ Future<void> accountMenu(
       await Navigator.push<void>(
         context,
         MaterialPageRoute(
-          builder: (_) => platform == CloudPlatform.github
+          builder: (_) => platform == CloudPlatform.webdav
+              ? WebDavLoginPage(services, accountId: accountId)
+              : platform == CloudPlatform.github
               ? GitHubLoginPage(services, accountId: accountId)
               : ManualLoginPage(services, platform),
         ),
@@ -597,6 +613,7 @@ class _WebLoginPageState extends State<WebLoginPage>
       }.contains(_baiduState['phase']);
   final _windows = <_WebLoginWindow>[];
   int _pollSequence = 0;
+  int? _activePoll;
   bool get _flushLogin =>
       Platform.isWindows && _target.platform == CloudPlatform.baidu;
   String _weiyunCaptureState = '';
@@ -615,6 +632,7 @@ class _WebLoginPageState extends State<WebLoginPage>
       ? '小米账号可在网页底部「更多方式」中登录，完成后自动保存'
       : '完成网页登录后将自动保存登录信息';
   late String status = _initialStatus;
+  String _webCompatibilityHint = '';
   String error = '';
   bool get active => mounted && !leaving && !completed;
   bool get checking => checkingWeb != null;
@@ -651,6 +669,9 @@ class _WebLoginPageState extends State<WebLoginPage>
       (_sameWeb(controller, web) ||
           _windows.any((window) => _sameWeb(window.controller, web)));
 
+  bool _currentPoll(InAppWebViewController web, int poll) =>
+      _activePoll == poll && _current(web) && !manualOpen;
+
   Future<void> _forgetBrowserCookies({
     bool logFailure = true,
     bool requireSuccess = false,
@@ -663,7 +684,10 @@ class _WebLoginPageState extends State<WebLoginPage>
         stage: 'cleanup',
         flush: _flushLogin,
       );
-      await forgetWebLoginCookies(manager, _target);
+      await forgetWebLoginCookies(manager, _target).timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => throw const AppException('网页登录信息清理超时'),
+      );
       diagnostics.record(
         'cookie_cleanup_completed',
         stage: 'cleanup',
@@ -949,6 +973,33 @@ class _WebLoginPageState extends State<WebLoginPage>
       if (!active) return;
       _tianyiBrowserId = '';
       _tianyiCaptureState = '';
+      _webCompatibilityHint = '';
+      if (_target.platform == CloudPlatform.tianyi &&
+          defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          final supported = await WebViewFeature.isFeatureSupported(
+            WebViewFeature.DOCUMENT_START_SCRIPT,
+          ).timeout(const Duration(seconds: 2));
+          if (!active) return;
+          if (!supported) {
+            _webCompatibilityHint =
+                '系统网页组件版本较旧，若滑块无法拖动，请更新 Android System WebView 或切换账号密码登录';
+          }
+          diagnostics.record(
+            'touch_adapter_support',
+            stage: 'initialize',
+            fields: {'documentStartSupported': supported},
+          );
+        } catch (error) {
+          diagnostics.record(
+            'touch_adapter_support_unknown',
+            level: 'warning',
+            stage: 'initialize',
+            fields: {'type': error.runtimeType.toString()},
+          );
+        }
+      }
+      if (!active) return;
       _baiduView = null;
       _baiduViewRevision++;
       setState(() => ready = true);
@@ -957,7 +1008,12 @@ class _WebLoginPageState extends State<WebLoginPage>
         stage: 'initialize',
         flush: _flushLogin,
       );
-      timer = Timer.periodic(const Duration(seconds: 2), (_) => _poll());
+      timer = Timer.periodic(
+        Duration(
+          milliseconds: _target.platform == CloudPlatform.tianyi ? 1500 : 2000,
+        ),
+        (_) => _poll(),
+      );
     } catch (e, stack) {
       if (active) {
         diagnostics.record(
@@ -1001,7 +1057,10 @@ class _WebLoginPageState extends State<WebLoginPage>
     } catch (_) {
       if (!readCookies) rethrow;
     }
-    if (!_current(web) || manualOpen) return '';
+    if (!_currentPoll(web, poll)) return '';
+    if (target.platform == CloudPlatform.tianyi) {
+      return _readTianyiCredentials(web, poll, page);
+    }
     Object? storage;
     if (target.localStorageKey != null && target.canPrepareLocalStorage(page)) {
       final preparation = await web
@@ -1009,7 +1068,7 @@ class _WebLoginPageState extends State<WebLoginPage>
             source: target.prepareStorageScript(_storageSession),
           )
           .timeout(const Duration(seconds: 5));
-      if (!_current(web) || manualOpen) return '';
+      if (!_currentPoll(web, poll)) return '';
       if (preparation == 'cleared') {
         // Fallback for older WebViews without document-start injection. Reset
         // the page's in-memory state once, before accepting this new session.
@@ -1021,7 +1080,7 @@ class _WebLoginPageState extends State<WebLoginPage>
       }
       if (!target.canReadLocalStorage(page)) return '';
       if (_sameWeb(web, controller)) await _submitWebPassword(web);
-      if (!_current(web) || manualOpen) return '';
+      if (!_currentPoll(web, poll)) return '';
       if (widget.passwordLogin != null && !passwordSent && !passwordFallback) {
         return '';
       }
@@ -1033,34 +1092,6 @@ class _WebLoginPageState extends State<WebLoginPage>
       )) {
         return '';
       }
-    }
-    if (target.platform == CloudPlatform.tianyi) {
-      if (TianyiWebLogin.trusted(page)) {
-        try {
-          await web
-              .evaluateJavascript(source: TianyiWebLogin.bootstrapScript)
-              .timeout(const Duration(seconds: 3));
-          final captured = TianyiWebLogin.decode(
-            await web
-                .evaluateJavascript(source: TianyiWebLogin.readScript)
-                .timeout(const Duration(seconds: 3)),
-          );
-          final id = TianyiWebLogin.browserId(captured['browserId']);
-          if (id.isNotEmpty) {
-            final currentPage = (await web.getUrl().timeout(
-              const Duration(seconds: 3),
-            ))?.toString();
-            if (_current(web) &&
-                !manualOpen &&
-                TianyiWebLogin.trusted(currentPage)) {
-              _tianyiBrowserId = id;
-            }
-          }
-        } catch (_) {
-          // A redirect can replace the page after the login iframe was read.
-        }
-      }
-      storage = {'browserId': _tianyiBrowserId};
     }
     if (target.platform == CloudPlatform.weiyun &&
         WeiyunWebLogin.trusted(page)) {
@@ -1081,7 +1112,7 @@ class _WebLoginPageState extends State<WebLoginPage>
         storage = null;
       }
     }
-    if (!_current(web) || manualOpen) return '';
+    if (!_currentPoll(web, poll)) return '';
     final stored = LoginCredentials.fromBrowser(
       target.platform,
       storage: storage,
@@ -1095,7 +1126,7 @@ class _WebLoginPageState extends State<WebLoginPage>
       var successfulReads = 0;
       var hostIndex = 0;
       for (final url in target.cookieUrls(page)) {
-        if (!_current(web) || manualOpen) return '';
+        if (!_currentPoll(web, poll)) return '';
         final readClock = Stopwatch()..start();
         final index = hostIndex++;
         try {
@@ -1108,6 +1139,7 @@ class _WebLoginPageState extends State<WebLoginPage>
           final pairs = await cookies!
               .getCookies(url: WebUri(url), webViewController: web)
               .timeout(const Duration(seconds: 3));
+          if (!_currentPoll(web, poll)) return '';
           successfulReads++;
           diagnostics.record(
             'browser_state_read_completed',
@@ -1140,30 +1172,10 @@ class _WebLoginPageState extends State<WebLoginPage>
             flush: _flushLogin,
           );
         }
-        if (!_current(web) || manualOpen) return '';
+        if (!_currentPoll(web, poll)) return '';
       }
       if (successfulReads == 0 && readError != null && stored.isEmpty) {
         throw const AppException('网页登录信息读取失败，请稍候再检测或刷新网页');
-      }
-    }
-    if (target.platform == CloudPlatform.tianyi) {
-      final native = LoginCredentials.cookiePairs(
-        LoginCredentials.mergeCookies(values),
-      );
-      final fields = <String, Object?>{
-        'nativeEntryCount': native.length,
-        'hasBrowserBinding': _tianyiBrowserId.isNotEmpty,
-        'hasPersistentSession': native.containsKey('COOKIE_LOGIN_USER'),
-        'hasPortalSession': native.containsKey('LOGIN_USER'),
-      };
-      final state = jsonEncode(fields);
-      if (state != _tianyiCaptureState) {
-        _tianyiCaptureState = state;
-        diagnostics.record(
-          'capture_state',
-          stage: 'read_credentials',
-          fields: fields,
-        );
       }
     }
     if (target.platform == CloudPlatform.weiyun) {
@@ -1200,6 +1212,135 @@ class _WebLoginPageState extends State<WebLoginPage>
     );
   }
 
+  Future<String> _readTianyiCredentials(
+    InAppWebViewController web,
+    int poll,
+    String? page,
+  ) async {
+    // Native cookies survive SSO redirects even while the document cannot run
+    // JavaScript. Read independent hosts together, preserving API precedence.
+    Object? readError;
+    var successfulReads = 0;
+    final urls = _target.cookieUrls(page);
+    final nativeRead = Future.wait([
+      for (final (index, url) in urls.indexed)
+        () async {
+          final readClock = Stopwatch()..start();
+          diagnostics.record(
+            'browser_state_read_started',
+            stage: 'read_credentials',
+            fields: {'poll': poll, 'hostIndex': index},
+          );
+          try {
+            final pairs = await cookies!
+                .getCookies(url: WebUri(url), webViewController: web)
+                .timeout(const Duration(seconds: 3));
+            if (!_currentPoll(web, poll)) return '';
+            successfulReads++;
+            diagnostics.record(
+              'browser_state_read_completed',
+              stage: 'read_credentials',
+              fields: {
+                'poll': poll,
+                'hostIndex': index,
+                'entryCount': pairs.length,
+                'durationMs': readClock.elapsedMilliseconds,
+              },
+            );
+            return pairs.map((c) => '${c.name}=${c.value}').join('; ');
+          } catch (e) {
+            readError = e;
+            diagnostics.record(
+              'browser_state_read_failed',
+              level: 'warning',
+              stage: 'read_credentials',
+              fields: {
+                'poll': poll,
+                'hostIndex': index,
+                'durationMs': readClock.elapsedMilliseconds,
+                'type': e.runtimeType.toString(),
+              },
+            );
+            return '';
+          }
+        }(),
+    ]);
+    var readingBinding = true;
+    Future<String> readBinding() async {
+      if (!TianyiWebLogin.trusted(page)) return '';
+      try {
+        await web.evaluateJavascript(source: TianyiWebLogin.bootstrapScript);
+        if (!readingBinding || !_currentPoll(web, poll)) return '';
+        final captured = TianyiWebLogin.decode(
+          await web.evaluateJavascript(source: TianyiWebLogin.readScript),
+        );
+        if (!readingBinding || !_currentPoll(web, poll)) return '';
+        final id = TianyiWebLogin.browserId(captured['browserId']);
+        if (id.isEmpty) return '';
+        final currentPage = (await web.getUrl())?.toString();
+        return readingBinding &&
+                _currentPoll(web, poll) &&
+                TianyiWebLogin.trusted(currentPage)
+            ? id
+            : '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    // The official parent binding was already captured before the callback.
+    // A loading document must not delay native-cookie validation to reread it.
+    final bindingRead = _tianyiBrowserId.isNotEmpty
+        ? Future.value(_tianyiBrowserId)
+        : readBinding().timeout(
+            const Duration(seconds: 2),
+            onTimeout: () {
+              readingBinding = false;
+              return '';
+            },
+          );
+    final values = await nativeRead;
+    final id = await bindingRead;
+    readingBinding = false;
+    if (!_currentPoll(web, poll)) return '';
+    if (successfulReads == 0 && readError != null) {
+      throw const AppException('网页登录信息读取失败，请稍候再检测或刷新网页');
+    }
+    if (id.isNotEmpty) _tianyiBrowserId = id;
+    final native = LoginCredentials.cookiePairs(
+      LoginCredentials.mergeCookies(values),
+    );
+    final fields = <String, Object?>{
+      'nativeEntryCount': native.length,
+      'hasBrowserBinding': _tianyiBrowserId.isNotEmpty,
+      'hasPersistentSession': native.containsKey('COOKIE_LOGIN_USER'),
+      'hasPortalSession': native.containsKey('LOGIN_USER'),
+    };
+    final state = jsonEncode(fields);
+    if (state != _tianyiCaptureState) {
+      _tianyiCaptureState = state;
+      diagnostics.record(
+        'capture_state',
+        stage: 'read_credentials',
+        fields: fields,
+      );
+    }
+    final raw = LoginCredentials.fromBrowser(
+      CloudPlatform.tianyi,
+      storage: {'browserId': _tianyiBrowserId},
+      cookies: values,
+    );
+    final candidates = TianyiWebLogin.cookieCandidates(raw);
+    if (candidates.length > 1) {
+      diagnostics.record(
+        'session_candidates_captured',
+        stage: 'read_credentials',
+        fields: {'poll': poll, 'candidateCount': candidates.length},
+      );
+    }
+    return raw;
+  }
+
   Future<void> _poll({bool userInitiated = false}) async {
     if (!active ||
         !visible ||
@@ -1213,6 +1354,7 @@ class _WebLoginPageState extends State<WebLoginPage>
     var web = controller!;
     checkingWeb = web;
     final poll = ++_pollSequence;
+    _activePoll = poll;
     final pollClock = Stopwatch()..start();
     diagnostics.record(
       'poll_started',
@@ -1245,12 +1387,20 @@ class _WebLoginPageState extends State<WebLoginPage>
         web = browser;
         checkingWeb = web;
         try {
-          candidate = await _readCredentials(web, poll);
+          final capture = _readCredentials(web, poll);
+          candidate = await (target.platform == CloudPlatform.tianyi
+              ? capture.timeout(
+                  const Duration(seconds: 12),
+                  onTimeout: () =>
+                      throw const AppException('天翼登录信息读取超时，请点击“检测登录”重试，或刷新网页'),
+                )
+              : capture);
         } catch (e, stack) {
           readError = e;
           readStack = stack;
           candidate = '';
         }
+        if (_activePoll != poll) return;
         if (candidate.isNotEmpty && _current(web)) break;
       }
       if (!_current(web) || manualOpen) return;
@@ -1295,13 +1445,16 @@ class _WebLoginPageState extends State<WebLoginPage>
         candidate,
         accountId: widget.accountId,
         browserUserAgent: target.userAgent,
+        validationTimeout: target.platform == CloudPlatform.tianyi
+            ? const Duration(seconds: 15)
+            : null,
         rememberedLogin: passwordSent
             ? widget.passwordLogin?.rememberedLogin ?? const {}
             : const {},
       );
       // Closing an SSO popup does not cancel its parent login. The account
       // service has already checked cancellation and account ownership.
-      if (!active || !ready || manualOpen) return;
+      if (!active || !ready || manualOpen || _activePoll != poll) return;
       diagnostics.record(
         'validation_succeeded',
         stage: 'validation',
@@ -1309,7 +1462,7 @@ class _WebLoginPageState extends State<WebLoginPage>
         flush: _flushLogin,
       );
       await _forgetBrowserCookies();
-      if (!active || !ready || manualOpen) return;
+      if (!active || !ready || manualOpen || _activePoll != poll) return;
       completed = true;
       widget.passwordLogin?.clear();
       timer?.cancel();
@@ -1324,7 +1477,8 @@ class _WebLoginPageState extends State<WebLoginPage>
         Navigator.pop(context);
       }
     } catch (e, stack) {
-      if ((stage == 'validation' ? active && ready : _current(web)) &&
+      if (_activePoll == poll &&
+          (stage == 'validation' ? active && ready : _current(web)) &&
           (!_baiduNative || _sameWeb(web, controller)) &&
           !manualOpen) {
         policy.failed(candidate, clock.elapsedMilliseconds);
@@ -1356,7 +1510,8 @@ class _WebLoginPageState extends State<WebLoginPage>
         },
         flush: _flushLogin,
       );
-      if (_sameWeb(checkingWeb, web)) {
+      if (_activePoll == poll) {
+        _activePoll = null;
         checkingWeb = null;
         if (active) setState(() {});
       }
@@ -1429,12 +1584,20 @@ class _WebLoginPageState extends State<WebLoginPage>
   Future<void> _loaded(InAppWebViewController web, WebUri? uri) async {
     if (!_current(web)) return;
     diagnostics.pageLoaded();
+    // Like manual detection, the native-cookie path does not depend on a
+    // rendering script finishing in a busy or navigating portal document.
+    if (_target.platform == CloudPlatform.tianyi) unawaited(_poll());
     try {
       if (_target.desktopMode && !_baiduNative) {
-        await web.evaluateJavascript(source: desktopLoginViewportScript);
+        final layout = web.evaluateJavascript(
+          source: desktopLoginViewportScript,
+        );
+        await (_target.platform == CloudPlatform.tianyi
+            ? layout.timeout(const Duration(seconds: 2))
+            : layout);
       }
       if (_target.platform == CloudPlatform.tianyi && _current(web)) {
-        await web.evaluateJavascript(source: TianyiWebLogin.mobileFormScript);
+        await web.evaluateJavascript(source: TianyiWebLogin.formScript);
       }
       final attempt = widget.passwordLogin;
       if (attempt != null && _current(web)) {
@@ -1495,6 +1658,17 @@ class _WebLoginPageState extends State<WebLoginPage>
     unawaited(_poll());
   }
 
+  void _restartTianyiCapture() {
+    // A fresh official parent creates a new binding. Invalidate outstanding
+    // reads and validation so a late result cannot restore the old session.
+    _tianyiBrowserId = '';
+    _tianyiCaptureState = '';
+    _activePoll = null;
+    checkingWeb = null;
+    widget.services.login.invalidate(_target.platform);
+    setState(() => status = _initialStatus);
+  }
+
   Widget _webView({_WebLoginWindow? popup}) => InAppWebView(
     key: ValueKey(
       popup?.id ??
@@ -1504,11 +1678,17 @@ class _WebLoginPageState extends State<WebLoginPage>
     ),
     webViewEnvironment: environment,
     windowId: popup?.id,
+    gestureRecognizers:
+        _target.platform == CloudPlatform.tianyi &&
+            defaultTargetPlatform == TargetPlatform.android
+        ? {Factory<OneSequenceGestureRecognizer>(EagerGestureRecognizer.new)}
+        : null,
     initialUrlRequest: popup == null
         ? URLRequest(url: WebUri(_target.url))
         : null,
     initialSettings:
         webSettings(
+            cloud: _target.platform,
             userAgent: _target.userAgent,
             desktopMode: _target.desktopMode,
             isPopup: popup != null,
@@ -1527,9 +1707,17 @@ class _WebLoginPageState extends State<WebLoginPage>
         ),
       if (_target.platform == CloudPlatform.tianyi)
         UserScript(
-          source: TianyiWebLogin.mobileFormScript,
+          source: TianyiWebLogin.formScript,
           injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-          forMainFrameOnly: true,
+          forMainFrameOnly: false,
+          allowedOriginRules: const {'https://open.e.189.cn'},
+        ),
+      if (_target.platform == CloudPlatform.tianyi &&
+          defaultTargetPlatform == TargetPlatform.android)
+        UserScript(
+          source: TianyiWebLogin.touchScript,
+          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          forMainFrameOnly: false,
           allowedOriginRules: const {'https://open.e.189.cn'},
         ),
       if (_target.platform == CloudPlatform.tianyi)
@@ -1589,9 +1777,14 @@ class _WebLoginPageState extends State<WebLoginPage>
     onCloseWindow: (web) {
       if (popup != null) _closeWindow(popup.id);
     },
-    onLoadStart: (web, _) {
+    onLoadStart: (web, url) {
       if (_current(web)) {
         if (_sameWeb(web, controller)) passwordDocumentReady = false;
+        if (_target.platform == CloudPlatform.tianyi &&
+            url?.origin == 'https://cloud.189.cn' &&
+            url?.path == '/web/login.html') {
+          _restartTianyiCapture();
+        }
         diagnostics.pageStarted();
       }
     },
@@ -1630,12 +1823,9 @@ class _WebLoginPageState extends State<WebLoginPage>
           _target.platform == CloudPlatform.tianyi &&
           action.isForMainFrame &&
           TianyiWebLogin.isCompletionLanding(url?.toString())) {
-        // The official mobile SSO callback has already stored its HttpOnly
-        // cookies. Its home/redirect document would send this mobile UA to a
-        // client promotion page. Validate the native jar before that hop.
+        // Let the portal callback and landing finish before the normal
+        // load/history polling reads their native cookies and browser binding.
         diagnostics.record('completion_redirect', stage: 'read_credentials');
-        unawaited(_poll(userInitiated: true));
-        return NavigationActionPolicy.CANCEL;
       }
       return active &&
               url != null &&
@@ -1684,6 +1874,7 @@ class _WebLoginPageState extends State<WebLoginPage>
     try {
       final web = _windows.isEmpty ? controller : _windows.last.controller;
       if (_target.platform == CloudPlatform.tianyi) {
+        _restartTianyiCapture();
         await web?.loadUrl(urlRequest: URLRequest(url: WebUri(_target.url)));
       } else {
         await web?.reload();
@@ -1738,6 +1929,14 @@ class _WebLoginPageState extends State<WebLoginPage>
       child: Column(
         children: [
           if (progress < 1 && ready) LinearProgressIndicator(value: progress),
+          if (_webCompatibilityHint.isNotEmpty && ready)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 9, 16, 0),
+              child: Text(
+                _webCompatibilityHint,
+                style: TextStyle(fontSize: 12, color: secondary(context)),
+              ),
+            ),
           if (!_baiduNative || _baiduWebVisible)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),

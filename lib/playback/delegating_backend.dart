@@ -30,6 +30,9 @@ class DelegatingPlaybackBackend extends PlaybackBackend {
   Future<void> setDecoderCompatibility(bool enabled) =>
       delegate.setDecoderCompatibility(enabled);
   @override
+  void setAutomaticRenderQuality(bool enabled) =>
+      delegate.setAutomaticRenderQuality(enabled);
+  @override
   void setRenderViewport(
     Size viewport,
     double pixelRatio,
@@ -67,6 +70,9 @@ class DelegatingPlaybackBackend extends PlaybackBackend {
   @override
   void setScreenDisplayMonitoringEnabled(bool enabled) =>
       delegate.setScreenDisplayMonitoringEnabled(enabled);
+  @override
+  void setVideoMonitoringEnabled(bool enabled) =>
+      delegate.setVideoMonitoringEnabled(enabled);
   @override
   bool get rendersSubtitlesNatively => delegate.rendersSubtitlesNatively;
   @override

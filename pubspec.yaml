@@ -1,7 +1,7 @@
 name: asterlink
 description: 文析助手，支持网盘解析、下载和 BT 在线播放。
 publish_to: none
-version: 2.3.5+235
+version: 2.4.5+245
 
 environment:
   sdk: '>=3.11.0 <4.0.0'
@@ -60,6 +60,12 @@ flutter:
     - assets/icons/
     - assets/navigation/
     - assets/licenses/
+    - assets/lan/
+    - assets/documents/
+    - assets/documents/vendor/
+    - assets/documents/vendor/cmaps/
+    - assets/documents/vendor/standard_fonts/
+    - assets/documents/vendor/wasm/
     - assets/support/appreciation-code.png
 dependency_overrides:
   desktop_drop:

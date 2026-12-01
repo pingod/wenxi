@@ -53,6 +53,39 @@ void main() {
   });
 
   test(
+    'Android manual launch carries the video and session without a preferred component',
+    () async {
+      final device = NativePlaybackDevice(
+        targetPlatform: TargetPlatform.android,
+      );
+      addTearDown(device.finish);
+      expect(device.supportsExternalPlayer, isTrue);
+      await device.start(video: true);
+      expect(
+        await device.openExternalPlayer(
+          url: 'http://127.0.0.1/video',
+          title: 'movie.mp4',
+          position: const Duration(seconds: 10),
+        ),
+        isTrue,
+      );
+      final request = nativeCalls.single;
+      expect(request.method, 'openExternalPlayer');
+      expect(request.arguments['url'], 'http://127.0.0.1/video');
+      expect(request.arguments['title'], 'movie.mp4');
+      expect(request.arguments['positionMs'], 10000);
+      expect(request.arguments['session'], calls.first.arguments['session']);
+      expect(request.arguments.containsKey('playerComponent'), isFalse);
+      await device.finish();
+      expect(nativeCalls.last.method, 'cancelExternalPlayer');
+      expect(
+        nativeCalls.last.arguments['session'],
+        request.arguments['session'],
+      );
+    },
+  );
+
+  test(
     'Android cadence updates are deduplicated and cleared on pause or unknown media',
     () async {
       final device = NativePlaybackDevice(

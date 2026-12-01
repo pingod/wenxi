@@ -70,6 +70,30 @@ void main() {
       Future<void>.delayed(Duration(milliseconds: ms));
 
   test(
+    'iOS constrains 4K output to the viewport and restores it after resizing',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      final fixture = create();
+      fixture.backend.setRenderViewport(
+        const Size(640, 360),
+        2,
+        BoxFit.contain,
+        1,
+      );
+      await tick();
+      expect(fixture.output.sizes, [const Size(1280, 720)]);
+      fixture.backend.setRenderViewport(
+        const Size(960, 540),
+        2,
+        BoxFit.contain,
+        1,
+      );
+      await tick();
+      expect(fixture.output.sizes.last, const Size(1920, 1080));
+    },
+  );
+
+  test(
     'Repeated notifications cannot starve a scheduled render resize',
     () async {
       final fixture = create();

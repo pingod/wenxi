@@ -769,7 +769,11 @@ class LanzouConnector extends CloudConnector {
                 'https://apifile.woozooo.com',
                 'https://apifile.lanzouw.com',
               }.contains(uri.origin)) &&
-          {'/ajaxm.php', '/ajaxfile.php'}.contains(uri.path) &&
+          {
+            '/ajaxm.php',
+            '/ajaxfile.php',
+            '/ajaxfiles.php',
+          }.contains(uri.path) &&
           !uri.hasFragment &&
           uri.queryParametersAll['file']?.length == 1,
       '蓝奏下载接口地址异常，请重新解析',
@@ -1027,6 +1031,7 @@ class _LanzouTransport {
         : await (method == 'POST' &&
                   (uri.path.endsWith('/ajaxm.php') ||
                       uri.path.endsWith('/ajaxfile.php') ||
+                      uri.path.endsWith('/ajaxfiles.php') ||
                       uri.path.endsWith('/filemoreajax.php'))
               ? http.readRequest
               : http.request)(

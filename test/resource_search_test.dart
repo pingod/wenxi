@@ -500,6 +500,78 @@ void main() {
     },
   );
 
+  test(
+    'All search history survives beyond twelve terms and stays bounded',
+    () async {
+      final store = StateStore.memory();
+      addTearDown(store.dispose);
+      final api = SearchApiFixture(
+        (_, _) => Stream.value(const ResourceSearchBatch([], complete: true)),
+      );
+      final search = ResourceSearch(store: store, api: api);
+      addTearDown(search.dispose);
+      for (var index = 1; index <= 105; index++) {
+        await search.search('资源 $index');
+      }
+      await store.flush();
+      final expected = [for (var index = 105; index >= 6; index--) '资源 $index'];
+      expect(search.allHistory, expected);
+      expect(search.history, expected.take(12).toList());
+      await search.search('资源 6');
+      await store.flush();
+      expect(search.allHistory, ['资源 6', ...expected.take(99)]);
+      final restoredStore = StateStore.memory(
+        decodePlainState(encodePlainState(store.data)),
+      );
+      addTearDown(restoredStore.dispose);
+      final restored = ResourceSearch(store: restoredStore, api: api);
+      addTearDown(restored.dispose);
+      expect(restored.allHistory, search.allHistory);
+      await restored.setIncognito(true);
+      await restored.search('私密资源');
+      await restored.search('资源 105');
+      await restoredStore.flush();
+      expect(restored.allHistory, search.allHistory);
+      await restored.clearHistory();
+      expect(restored.allHistory, isEmpty);
+      expect(restored.history, isEmpty);
+    },
+  );
+
+  test(
+    'Legacy and restored search history keeps valid terms in recent order',
+    () async {
+      final store = StateStore.memory({
+        'resourceSearchHistory': [
+          ' Python ',
+          'python',
+          1,
+          '',
+          ' ',
+          List.filled(121, 'x').join(),
+          for (var index = 1; index <= 28; index++) '旧搜索 $index',
+        ],
+      });
+      addTearDown(store.dispose);
+      final search = ResourceSearch(
+        store: store,
+        api: SearchApiFixture(
+          (_, _) => Stream.value(const ResourceSearchBatch([], complete: true)),
+        ),
+      );
+      addTearDown(search.dispose);
+      final expected = [
+        'Python',
+        for (var index = 1; index <= 28; index++) '旧搜索 $index',
+      ];
+      expect(search.allHistory, expected);
+      await search.search('python');
+      await store.flush();
+      expect(search.allHistory, ['python', ...expected.skip(1)]);
+      expect(search.history, ['python', ...expected.skip(1).take(11)]);
+    },
+  );
+
   test('queued incognito changes cannot save a private search', () async {
     final store = StateStore.memory({
       'resourceSearchHistory': ['原记录'],

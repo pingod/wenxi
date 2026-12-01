@@ -52,6 +52,7 @@ class AppSettings {
     this.threadOverrides = const {},
     this.githubAcceleration = const GitHubAcceleration(),
     this.destination,
+    this.askDownloadDestination = false,
     this.browserView = 'list',
     this.browserDisplays = const {},
     this.clipboardRecognition = true,
@@ -60,6 +61,7 @@ class AppSettings {
     this.quarkAuthenticatedDirectDownload = false,
     this.hideGuestDownloadNotice = false,
     this.hideBaiduDownloadNotice = false,
+    this.baiduDownloadNoticeRead = false,
     this.warnOnMobileDataDownload = true,
   });
   final String theme;
@@ -83,6 +85,7 @@ class AppSettings {
   final Map<String, int> threadOverrides;
   final GitHubAcceleration githubAcceleration;
   final String? destination;
+  final bool askDownloadDestination;
   final String browserView;
   final Map<String, BrowserDisplaySettings> browserDisplays;
   BrowserDisplaySettings browserDisplayFor(CloudPlatform platform) =>
@@ -94,9 +97,11 @@ class AppSettings {
   final bool quarkAuthenticatedDirectDownload;
   final bool hideGuestDownloadNotice;
   final bool hideBaiduDownloadNotice;
+  final bool baiduDownloadNoticeRead;
   final bool warnOnMobileDataDownload;
   static const profiles = {
     'github': ('GitHub', 8),
+    'webdav': ('WebDAV', 8),
     'pikpak': ('PikPak网盘', 8),
     'feijipan': ('小飞机网盘', 8),
     'ctfile': ('城通网盘', 8),
@@ -121,6 +126,7 @@ class AppSettings {
       profile == 'baidu_preview' || profiles.containsKey(profile)
       ? profile
       : switch (platform) {
+          CloudPlatform.webdav => 'webdav',
           CloudPlatform.github => 'github',
           CloudPlatform.pikpak => 'pikpak',
           CloudPlatform.feijipan => 'feijipan',
@@ -179,6 +185,7 @@ class AppSettings {
     'githubAcceleration': githubAcceleration.toJson(),
     'githubAccelerationPolicy': 1,
     'destination': destination,
+    'askDownloadDestination': askDownloadDestination,
     'browserView': browserView,
     'browserDisplays': {
       for (final entry in browserDisplays.entries)
@@ -191,6 +198,7 @@ class AppSettings {
     'quarkAuthenticatedDirectDownload': quarkAuthenticatedDirectDownload,
     'hideGuestDownloadNotice': hideGuestDownloadNotice,
     'hideBaiduDownloadNotice': hideBaiduDownloadNotice,
+    'baiduDownloadNoticeRead': baiduDownloadNoticeRead,
     'warnOnMobileDataDownload': warnOnMobileDataDownload,
   };
   factory AppSettings.fromJson(Json j) => AppSettings(
@@ -238,6 +246,7 @@ class AppSettings {
       migrateLegacyDefault: j.integer('githubAccelerationPolicy') < 1,
     ),
     destination: j['destination']?.toString(),
+    askDownloadDestination: j.boolean('askDownloadDestination'),
     browserView: j.str('browserView') == 'grid' ? 'grid' : 'list',
     browserDisplays: {
       for (final entry in j.obj('browserDisplays').entries)
@@ -257,6 +266,7 @@ class AppSettings {
     ),
     hideGuestDownloadNotice: j.boolean('hideGuestDownloadNotice', false),
     hideBaiduDownloadNotice: j.boolean('hideBaiduDownloadNotice', false),
+    baiduDownloadNoticeRead: j.boolean('baiduDownloadNoticeRead', false),
     warnOnMobileDataDownload: j.boolean('warnOnMobileDataDownload', true),
   );
   AppSettings update(Json fields) =>

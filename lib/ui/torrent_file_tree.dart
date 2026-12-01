@@ -51,19 +51,4 @@ class TorrentFileTree {
   }
 
   final root = TorrentFileNode('');
-
-  List<({TorrentFileNode node, int depth})> visible(Set<String> collapsed) {
-    final rows = <({TorrentFileNode node, int depth})>[];
-    void visit(TorrentFileNode parent, int depth) {
-      for (final node in parent.children) {
-        rows.add((node: node, depth: depth));
-        if (node.directory && !collapsed.contains(node.path)) {
-          visit(node, depth + 1);
-        }
-      }
-    }
-
-    visit(root, 0);
-    return rows;
-  }
 }

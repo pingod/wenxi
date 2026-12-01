@@ -38,10 +38,13 @@ Duration? parseRetryAfter(String? header) {
 }
 
 class DownloadNetworkException extends AppException {
-  const DownloadNetworkException(this.kind, {this.retryable = true})
+  const DownloadNetworkException(this.kind, {this.retryable = true, this.cause})
     : super('下载连接中断或超时，请检查网络后重试');
   final String kind;
   final bool retryable;
+  // Keep the native failure for structured diagnostics, without adding URLs or
+  // request headers to the user-facing exception message.
+  final Object? cause;
 }
 
 class DownloadRetryExhausted extends AppException {
@@ -153,6 +156,14 @@ class TransferHttp {
     zoneValues: {_policyKey: spec.networkPolicy},
   );
 
+  Future<({String text, String url})> textDownloadResponse(
+    DownloadSpec spec, {
+    String? url,
+  }) => runZoned(
+    () => textResponse(url ?? spec.url, spec.headers),
+    zoneValues: {_policyKey: spec.networkPolicy},
+  );
+
   static Dio _createClient({DownloadNetworkPolicy? policy}) =>
       Dio(
           BaseOptions(
@@ -240,6 +251,7 @@ class TransferHttp {
       throw DownloadNetworkException(
         e.type.name,
         retryable: retryableDownloadError(e),
+        cause: e.error,
       );
     }
   }
@@ -382,6 +394,7 @@ class TransferHttp {
       throw DownloadNetworkException(
         e.type.name,
         retryable: retryableDownloadError(e),
+        cause: e.error,
       );
     } finally {
       cancel.cancel();

@@ -5,7 +5,8 @@ final _htmlEntity = RegExp(
 );
 
 /// Decode complete character references once, preserving literal markup and
-/// ordinary ampersands. This is for display; file operations retain the raw name.
+/// ordinary ampersands. Display labels and new local download names use this;
+/// remote file operations and source metadata retain the raw name.
 String unescapeDisplayName(String name) =>
     name.replaceAllMapped(_htmlEntity, (match) {
       final reference = match[0]!;

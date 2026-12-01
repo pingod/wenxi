@@ -11,7 +11,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:asterlink/playback/playback_state.dart';
-import 'package:path/path.dart' as p;
 import '../core/json.dart';
 import '../domain/models.dart';
 import '../domain/auth.dart';
@@ -29,6 +28,8 @@ import '../playback/subtitle_files.dart';
 import '../playback/online_subtitles.dart';
 import '../diagnostics/app_log.dart';
 import 'player_theme.dart';
+import 'video_player_picker.dart';
+import 'player_error_panel.dart';
 import 'windows_gpu_preference_tile.dart';
 import 'player_components_page.dart';
 import 'player_rate_input.dart';
@@ -136,10 +137,12 @@ class _PlayerPageState extends State<PlayerPage>
   Duration _seekStart = Duration.zero;
   double _dragX = 0, _dragY = 0, _viewportWidth = 1, _viewportHeight = 1;
   double _verticalInitial = 0, _verticalTarget = 0;
+  double? _verticalStartX;
+  static const _verticalSideFraction = .3;
   bool _brightnessDrag = false, _verticalActive = false;
   final _surfaceTouches = <int, Offset>{};
   bool _multiTouch = false, _pinching = false, _pinchChanged = false;
-  double _pinchInitialSpan = 0, _pinchInitialScale = 1, _pinchRenderScale = 1;
+  double _pinchInitialSpan = 0, _pinchInitialScale = 1;
   double _pinchInitialRotation = 0,
       _pinchLastAngle = 0,
       _pinchRotationDelta = 0;
@@ -160,9 +163,17 @@ class _PlayerPageState extends State<PlayerPage>
   Future<void> _brightnessWork = Future.value();
   double _lastAudibleVolume = 100;
   int _volumeRevision = 0;
+  bool get _desktopInput => const {
+    TargetPlatform.windows,
+    TargetPlatform.macOS,
+    TargetPlatform.linux,
+  }.contains(device.targetPlatform);
   RawDialogRoute<void>? _activePanel;
   PlaybackPreferences? _layoutDraft;
   double _boostStartRate = 2;
+  static const _boostStepDistance = 24.0;
+  int _boostStep = 0;
+  double _boostDirection = 0;
   bool _boostGestureActive = false;
   Offset _boostLastOffset = Offset.zero, _boostVerticalOrigin = Offset.zero;
   double _boostHorizontalOrigin = 0;
@@ -313,9 +324,9 @@ class _PlayerPageState extends State<PlayerPage>
       _finishPinch(refresh: false);
       _hidePinchReset(refresh: false);
     }
-    if (controller.notice.isNotEmpty && controller.notice != _seenNotice) {
+    if (controller.notice != _seenNotice) {
       _seenNotice = controller.notice;
-      _showHud(controller.notice);
+      if (_seenNotice.isNotEmpty) _showHud(_seenNotice);
     }
     final fontMessage = controller.backend?.subtitleFontMessage ?? '';
     if (fontMessage != _seenFontMessage) {
@@ -877,6 +888,8 @@ class _PlayerPageState extends State<PlayerPage>
         : controller.preferences.boostRate;
     _boostLastOffset = _boostVerticalOrigin = Offset.zero;
     _boostHorizontalOrigin = 0;
+    _boostStep = 0;
+    _boostDirection = 0;
     _hudTimer?.cancel();
     setState(() {
       _boostGestureActive = true;
@@ -900,6 +913,8 @@ class _PlayerPageState extends State<PlayerPage>
     }
     final vertical = offset - _boostVerticalOrigin;
     if (vertical.dy.abs() > vertical.dx.abs()) {
+      _boostHorizontalOrigin = offset.dx;
+      _boostDirection = 0;
       if (vertical.dy.abs() < 48) return;
       if (vertical.dy > 0) {
         _endBoostGesture(cancelled: true);
@@ -910,18 +925,38 @@ class _PlayerPageState extends State<PlayerPage>
         _boostVerticalOrigin = offset;
         _boostHorizontalOrigin = offset.dx;
         _boostStartRate = controller.effectiveRate;
+        _boostStep = 0;
         if (!wasLocked) _showBoostIndicator();
       }
       return;
     }
-    final rate =
-        (_boostStartRate +
-                ((offset.dx - _boostHorizontalOrigin) / 48).truncate() * .5)
-            .clamp(
-              PlaybackPreferences.minBoostRate,
-              PlaybackPreferences.maxBoostRate,
-            )
-            .toDouble();
+    if (movement.dx == 0) return;
+    // Start a reversal at the latest finger position, not the original press.
+    // Keep a full step of travel in either direction to filter hand jitter.
+    final direction = movement.dx.sign;
+    if (direction != _boostDirection) {
+      _boostHorizontalOrigin = offset.dx - movement.dx;
+      _boostDirection = direction;
+    }
+    final steps = ((offset.dx - _boostHorizontalOrigin) / _boostStepDistance)
+        .truncate();
+    final minStep = ((PlaybackPreferences.minBoostRate - _boostStartRate) / .5)
+        .floor();
+    final maxStep = ((PlaybackPreferences.maxBoostRate - _boostStartRate) / .5)
+        .ceil();
+    _boostStep = (_boostStep + steps).clamp(minStep, maxStep);
+    _boostHorizontalOrigin += steps * _boostStepDistance;
+    if (_boostStep == minStep && direction < 0 ||
+        _boostStep == maxStep && direction > 0) {
+      // Discard travel beyond the limit so returning never has a dead zone.
+      _boostHorizontalOrigin = offset.dx;
+    }
+    final rate = (_boostStartRate + _boostStep * .5)
+        .clamp(
+          PlaybackPreferences.minBoostRate,
+          PlaybackPreferences.maxBoostRate,
+        )
+        .toDouble();
     if (rate == controller.effectiveRate) return;
     _run(() => controller.adjustBoost(rate));
     _showBoostIndicator();
@@ -1220,7 +1255,6 @@ class _PlayerPageState extends State<PlayerPage>
         _pinchChanged = false;
         _pinchResetShown = false;
         _pinchGeneration = controller.generation;
-        _pinchRenderScale = controller.preferences.videoScale;
         _rebasePinch();
         _hudTimer?.cancel();
         setState(() {
@@ -1236,6 +1270,52 @@ class _PlayerPageState extends State<PlayerPage>
       _pinchInitialSpan = 0;
     }
     if (_multiTouch) _clearTapSequence();
+  }
+
+  void _surfacePointerSignal(PointerSignalEvent event) {
+    if (!_desktopInput ||
+        device.isTelevision ||
+        locked ||
+        _leaving ||
+        _editingLayout ||
+        _modalDepth > 0 ||
+        ModalRoute.of(context)?.isCurrent == false ||
+        !controller.ready ||
+        !controller.hasVideo ||
+        controller.casting ||
+        event is! PointerScrollEvent ||
+        event.kind != PointerDeviceKind.mouse) {
+      return;
+    }
+    final delta = event.scrollDelta;
+    if (!delta.dy.isFinite ||
+        delta.dy == 0 ||
+        delta.dx.abs() > delta.dy.abs()) {
+      return;
+    }
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      _stepVolume(delta.dy < 0 ? 5 : -5);
+    });
+  }
+
+  void _stepVolume(double delta) {
+    // Preferences update before the native reply, so fast wheel/key repeats
+    // accumulate even when the backend has not published its latest volume.
+    final current = controller.systemVolumeControl != null || controller.casting
+        ? controller.state.volume
+        : controller.preferences.volume;
+    final value = (current + delta).clamp(0, 100).toDouble();
+    final revision = ++_volumeRevision;
+    if (value == current) {
+      _showHud('音量 ${value.round()}%');
+      return;
+    }
+    _run(() async {
+      await controller.setVolume(value);
+      if (mounted && !_leaving && !locked && revision == _volumeRevision) {
+        _showHud('音量 ${controller.state.volume.round()}%');
+      }
+    });
   }
 
   void _rebasePinch() {
@@ -1388,7 +1468,6 @@ class _PlayerPageState extends State<PlayerPage>
       ),
     );
     if (_pinching) {
-      _pinchRenderScale = 1;
       if (_surfaceTouches.length == 2) {
         _rebasePinch();
       } else {
@@ -1488,8 +1567,13 @@ class _PlayerPageState extends State<PlayerPage>
   void _verticalStart(DragStartDetails details) {
     _clearTapSequence();
     if (_multiTouch || locked || !controller.ready) return;
+    // Select by pointer-down position: crossing a boundary before the drag
+    // recognizer starts must not turn a middle touch into a side adjustment.
+    final startX = _verticalStartX ?? details.localPosition.dx;
+    final sideWidth = _viewportWidth * _verticalSideFraction;
+    if (startX >= sideWidth && startX <= _viewportWidth - sideWidth) return;
     _verticalActive = true;
-    _brightnessDrag = details.localPosition.dx < _viewportWidth / 2;
+    _brightnessDrag = startX < sideWidth;
     _brightnessFolder = controller.folderKey;
     _brightnessChanged = false;
     _verticalInitial = _brightnessDrag
@@ -1545,6 +1629,7 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   void _verticalEnd() {
+    _verticalStartX = null;
     if (_multiTouch) return;
     _volumeTimer?.cancel();
     _volumeTimer = null;
@@ -1668,17 +1753,7 @@ class _PlayerPageState extends State<PlayerPage>
       _showHud('前进 15 秒');
     } else if (key == LogicalKeyboardKey.arrowUp ||
         key == LogicalKeyboardKey.arrowDown) {
-      final value =
-          (controller.state.volume +
-                  (key == LogicalKeyboardKey.arrowUp ? 5 : -5))
-              .clamp(0, 100)
-              .toDouble();
-      _run(() async {
-        await controller.setVolume(value);
-        if (mounted && !_leaving) {
-          _showHud('音量 ${controller.state.volume.round()}%');
-        }
-      });
+      _stepVolume(key == LogicalKeyboardKey.arrowUp ? 5 : -5);
     } else if (Platform.isWindows &&
         (key == LogicalKeyboardKey.comma || key == LogicalKeyboardKey.period)) {
       final rate =
@@ -2699,6 +2774,20 @@ class _PlayerPageState extends State<PlayerPage>
                         _run(() => controller.setDecoderCompatibility(value)),
             ),
           if (Platform.isWindows) const PlayerComponentsTile(),
+          if (controller.hasVideo)
+            AppSwitchListTile(
+              key: const Key('player-automatic-render-quality'),
+              title: const Text('自动平衡画质与流畅度'),
+              subtitle: const Text('持续丢帧时暂时降低输出画质，稳定后恢复；关闭则保持画质'),
+              value: controller.preferences.automaticRenderQuality,
+              onChanged: (value) => _run(
+                () => controller.updatePreferences(
+                  controller.preferences.copyWith(
+                    automaticRenderQuality: value,
+                  ),
+                ),
+              ),
+            ),
           if (controller.hasVideo && !device.isTelevision)
             AppSwitchListTile(
               title: const Text('自动适配视频方向'),
@@ -2907,9 +2996,10 @@ class _PlayerPageState extends State<PlayerPage>
             child: Text(
               [
                 '拖动进度条可快速定位播放位置。',
-                '横向滑动调整进度，左侧上下滑动调亮度，右侧调音量；长按加速，按住上滑锁定、下滑取消。',
+                '横向滑动调整进度，左侧 30% 上下滑动调亮度，右侧 30% 调音量；中间可双指缩放。长按加速，按住上滑锁定、下滑取消。',
                 if (isDesktopPlatform)
                   '键盘：空格播放/暂停，←/→跳转，↑/↓音量，F 全屏，Esc 返回，M 静音。',
+                if (_desktopInput) '鼠标滚轮：在视频画面上向上增大音量，向下减小，每次 5%。',
                 if (Platform.isWindows) '鼠标中键切换全屏；逗号增加 0.5 倍速，句号降低 0.5 倍速。',
               ].join('\n\n'),
               style: const TextStyle(
@@ -3212,6 +3302,13 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+  String get _externalPlatform => switch (device.targetPlatform) {
+    TargetPlatform.android => 'android',
+    TargetPlatform.macOS => 'macos',
+    TargetPlatform.linux => 'linux',
+    _ => 'windows',
+  };
+
   Future<void> _openExternalPlayer() async {
     if (_leaving || controller.openingExternalPlayer || controller.loading) {
       return;
@@ -3239,14 +3336,9 @@ class _PlayerPageState extends State<PlayerPage>
         );
         if (opened && executable != null) {
           try {
-            await ExternalPlayerHistory(controller.history.store).used(
-              executable,
-              platform: Platform.isMacOS
-                  ? 'macos'
-                  : Platform.isLinux
-                  ? 'linux'
-                  : 'windows',
-            );
+            await ExternalPlayerHistory(
+              controller.history.store,
+            ).used(executable, platform: _externalPlatform);
           } catch (_) {
             // A launched player already owns the stream. A failed preference
             // write must not close that stream or restart internal audio.
@@ -3261,81 +3353,13 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  Future<String?> _chooseWindowsPlayer() async {
-    final historyStore = ExternalPlayerHistory(controller.history.store);
-    final history = Platform.isMacOS
-        ? historyStore.macos
-        : Platform.isLinux
-        ? historyStore.linux
-        : historyStore.windows;
-    final saved = history.firstOrNull ?? '';
-    if (history.isNotEmpty) {
-      final route = DialogRoute<String>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('选择外部播放器'),
-          content: SizedBox(
-            width: 380,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                const Text('最近使用，可直接点击启动。'),
-                const SizedBox(height: 8),
-                for (final path in history)
-                  ListTile(
-                    key: ValueKey('external-player-$path'),
-                    leading: const Icon(CupertinoIcons.play_rectangle),
-                    title: Text(p.basename(path)),
-                    subtitle: Text(
-                      path,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onTap: () => Navigator.pop(context, path),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, 'choose'),
-              child: const Text('选择其他播放器'),
-            ),
-          ],
-        ),
-      );
-      final selected = await Navigator.of(context).push(route);
-      // Wait until the Flutter modal has released focus before opening the
-      // native file dialog. Reentrant dialogs can leave Windows' owner disabled.
-      await route.completed;
-      if (selected == null || !mounted || _leaving) return null;
-      if (selected != 'choose') return selected;
-    }
-    if (Platform.isMacOS && widget.chooseExternalPlayer == null) {
-      return const MethodChannel(
-        'com.asterlink.app/native',
-      ).invokeMethod<String>('selectExternalPlayer');
-    }
-    final selected =
-        await (widget.chooseExternalPlayer?.call() ??
-            openFile(
-              // Windows ships executables with an `.exe` suffix; Linux players
-              // are extensionless binaries, so the filter must not hide them.
-              acceptedTypeGroups: Platform.isWindows
-                  ? const [
-                      XTypeGroup(label: '播放器程序', extensions: ['exe']),
-                    ]
-                  : const [XTypeGroup(label: '播放器程序')],
-              initialDirectory: saved.isNotEmpty ? p.dirname(saved) : null,
-              confirmButtonText: '选择播放器',
-            ));
-    if (!mounted || _leaving) return null;
-    return selected?.path;
-  }
+  Future<String?> _chooseWindowsPlayer() => chooseDesktopVideoPlayer(
+    context,
+    ExternalPlayerHistory(controller.history.store),
+    platform: _externalPlatform,
+    chooseFile: widget.chooseExternalPlayer,
+    isActive: () => mounted && !_leaving,
+  );
 
   Widget _icon(
     String label,
@@ -3417,9 +3441,7 @@ class _PlayerPageState extends State<PlayerPage>
     _safeInsetsSize = media.size;
     _safeInsets = safeInsets;
     final insets = _centerPlayerInsets(safeInsets);
-    final screenInsets = _centerPlayerInsets(
-      device.screenDisplayInsetsFor(media),
-    );
+    final screenInsets = device.screenDisplayInsetsFor(media);
     final screenCutouts =
         device.screenDisplayCutoutsFor(media) ?? const <Rect>[];
     final chromeMedia = media.copyWith(
@@ -3514,11 +3536,10 @@ class _PlayerPageState extends State<PlayerPage>
                             controller.preferences.fit == PlaybackFit.contain
                         ? BoxFit.contain
                         : BoxFit.cover,
-                    desktopPip
-                        ? 1
-                        : _pinching
-                        ? _pinchRenderScale
-                        : controller.preferences.videoScale,
+                    // Zoom is a compositor transform. Resizing the native
+                    // output on finger-up recreates decoder surfaces and can
+                    // stall playback; keep viewport-based output throughout.
+                    1,
                     stableOrientation:
                         device.supportsOrientation &&
                         !device.isTelevision &&
@@ -3667,6 +3688,7 @@ class _PlayerPageState extends State<PlayerPage>
                       if (!pip && !_editingLayout)
                         Positioned.fill(
                           child: Listener(
+                            onPointerSignal: _surfacePointerSignal,
                             onPointerDown: _surfacePointerDown,
                             onPointerMove: _surfacePointerMove,
                             onPointerUp: _surfacePointerEnd,
@@ -3697,6 +3719,8 @@ class _PlayerPageState extends State<PlayerPage>
                                   }
                                 },
                                 onVerticalDragStart: _verticalStart,
+                                onVerticalDragDown: (details) =>
+                                    _verticalStartX = details.localPosition.dx,
                                 onVerticalDragUpdate: _verticalUpdate,
                                 onVerticalDragEnd: (_) => _verticalEnd(),
                                 onVerticalDragCancel: _verticalEnd,
@@ -4003,7 +4027,7 @@ class _PlayerPageState extends State<PlayerPage>
   EdgeInsets _centerPlayerInsets(EdgeInsets insets) {
     if (!Platform.isAndroid || device.isTelevision) return insets;
     // A camera cutout on only one side shifts the safe rectangle's center.
-    // Mirror the larger inset so chrome and passive text stay centered on the
+    // Mirror the larger inset so controls stay centered on the
     // player viewport, independently of video size, fit and transforms.
     final horizontal = math.max(insets.left, insets.right);
     return insets.copyWith(left: horizontal, right: horizontal);
@@ -4589,62 +4613,28 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  Widget _errorPanel() => SafeArea(
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(24, 72, 24, 24),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
-          child: Material(
-            color: playerPanelColor,
-            borderRadius: BorderRadius.circular(14),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    CupertinoIcons.exclamationmark_circle,
-                    color: Colors.white60,
-                    size: 32,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    controller.error,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white, height: 1.5),
-                  ),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: 8,
-                    children: [
-                      FilledButton(
-                        onPressed: _authorizing
-                            ? null
-                            : () => _run(
-                                _needsUcTv ? _authorizeUcTv : controller.retry,
-                              ),
-                        child: Text(_needsUcTv ? '扫码授权播放' : '刷新重试'),
-                      ),
-                      if (widget.onDownload != null)
-                        OutlinedButton(
-                          onPressed: _adding ? null : () => _run(_download),
-                          child: Text(
-                            controller.current.platform == CloudPlatform.uc
-                                ? '下载原文件'
-                                : '下载文件',
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
+  Widget _errorPanel() => PlayerErrorPanel(
+    error: controller.error,
+    retryLabel: _needsUcTv
+        ? '扫码授权播放'
+        : controller.playbackRuntimeFailed
+        ? '重试播放器'
+        : '刷新重试',
+    onRetry: _authorizing
+        ? null
+        : () => _run(_needsUcTv ? _authorizeUcTv : controller.retry),
+    showExternalPlayer:
+        controller.playbackRuntimeFailed &&
+        controller.hasVideo &&
+        device.supportsExternalPlayer,
+    onExternalPlayer: controller.openingExternalPlayer
+        ? null
+        : () => _run(_openExternalPlayer),
+    showDownload: widget.onDownload != null,
+    downloadLabel: controller.current.platform == CloudPlatform.uc
+        ? '下载原文件'
+        : '下载文件',
+    onDownload: _adding ? null : () => _run(_download),
   );
 }
 

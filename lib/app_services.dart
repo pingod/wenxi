@@ -20,6 +20,7 @@ import 'data/cloud_favorites.dart';
 import 'data/cloud_save_locations.dart';
 import 'data/cloud_command_history.dart';
 import 'data/http.dart';
+import 'data/uploads/upload_concurrency.dart';
 import 'data/remote_control_http.dart';
 import 'data/remote_control_service.dart';
 import 'data/announcement_service.dart';
@@ -29,6 +30,7 @@ import 'data/app_update_service.dart';
 import 'data/github_update_service.dart';
 import 'data/providers/uc.dart';
 import 'data/providers/github.dart';
+import 'data/providers/webdav.dart';
 import 'data/providers/baidu.dart';
 import 'data/providers/quark.dart';
 import 'data/providers/pan123.dart';
@@ -43,6 +45,7 @@ import 'domain/models.dart';
 import 'domain/browser_return.dart';
 import 'domain/settings.dart';
 import 'download/download_manager.dart';
+import 'preview/document_downloads.dart';
 import 'download/mobile_data_download_guard.dart';
 import 'download/transfer_activity.dart';
 import 'download/navigation_transfers.dart';
@@ -53,6 +56,7 @@ import 'transfer/cross_transfer_relay.dart';
 import 'lan/lan_service.dart';
 import 'lan/lan_download_route.dart';
 import 'lan/lan_files.dart';
+import 'lan/lan_browser_receiver.dart';
 import 'download/download_shutdown.dart';
 import 'download/download_overlay.dart';
 import 'download/transfer_http.dart';
@@ -67,6 +71,7 @@ import 'platform/external_open.dart';
 import 'platform/native_engine.dart';
 import 'platform/desktop_actions.dart';
 import 'platform/desktop_platform.dart';
+import 'platform/executable_path.dart';
 import 'platform/linux_actions.dart';
 import 'platform/macos_actions.dart';
 import 'platform/windows_actions.dart';
@@ -296,6 +301,13 @@ class AppServices extends ChangeNotifier {
         LanService(
           store: store,
           files: LanFiles(android: platformFeatures && Platform.isAndroid),
+          browserReceiver: LanBrowserReceiver(
+            store: store,
+            cache: Directory(p.join(cacheDirectory.path, 'lan-browser')),
+            files: files,
+            destination: () => lanBrowserDestination,
+            budget: () => downloads.space,
+          ),
           foreground: backgroundTransfers
               ? () => transferActivity.sync()
               : null,
@@ -322,9 +334,12 @@ class AppServices extends ChangeNotifier {
         }
       },
     );
+    final uploadFileSlots = UploadWorkLimiter(settings.crossTransferConcurrent);
     uploads = UploadManager(
       store: store,
       cloud: cloud,
+      concurrencyProvider: () => settings.crossTransferConcurrent,
+      fileSlots: uploadFileSlots,
       sources: UploadSources(
         android: platformFeatures && Platform.isAndroid,
         ios: platformFeatures && Platform.isIOS,
@@ -335,6 +350,7 @@ class AppServices extends ChangeNotifier {
       store: store,
       cloud: cloud,
       concurrent: () => settings.crossTransferConcurrent,
+      fileSlots: uploadFileSlots,
       relay: CrossTransferRelay(
         cloud: cloud,
         http: transfer,
@@ -460,6 +476,8 @@ class AppServices extends ChangeNotifier {
   late final BackgroundRepository backgrounds;
   late final GopeedEngine engine;
   late final DownloadManager downloads;
+  // Optional viewer work is created only on demand, never during bootstrap.
+  late final documentDownloads = DocumentDownloads(downloads);
   late final MobileDataDownloadGuard mobileDataDownloads;
   late final UploadManager uploads;
   late final RapidTransferManager rapidTransfers;
@@ -609,6 +627,20 @@ class AppServices extends ChangeNotifier {
       ? MacosActions(supported: supported)
       : LinuxActions(supported: supported);
 
+  String? get lanBrowserDestination {
+    if (isDesktopPlatform) {
+      final saved = store.data.obj('lanBrowserDestination');
+      final value = saved['path'];
+      if (saved.containsKey('path') && (value == null || value is String)) {
+        return value as String?;
+      }
+    }
+    return settings.destination;
+  }
+
+  Future<void> updateLanBrowserDestination(String? path) =>
+      store.put('lanBrowserDestination', {'path': path});
+
   static Future<AppServices> open() async {
     final startup = Stopwatch()..start();
     Directory data, cache, destination;
@@ -649,10 +681,10 @@ class AppServices extends ChangeNotifier {
           'AsterLink',
         ),
       );
-      transport = DesktopGopeedTransport(
-        executable: p.join(
-          p.dirname(Platform.resolvedExecutable),
-          desktopHelperName(),
+      transport = DesktopGopeedTransport.lazy(
+        executable: () => desktopDownloadExecutable(
+          applicationExecutablePath(),
+          Platform.operatingSystem,
         ),
       );
     }
@@ -866,6 +898,13 @@ class AppServices extends ChangeNotifier {
   }
 
   void _changed() {
+    final dav = cloud.connector(CloudPlatform.webdav);
+    if (dav is WebDavConnector) {
+      dav.retainSessions([
+        for (final profile in vault.profiles(CloudPlatform.webdav))
+          vault.credentialFor(CloudPlatform.webdav, profile.id)!,
+      ]);
+    }
     for (final platform in CloudPlatform.values) {
       final credential = vault.credential(platform),
           revision = (vault.activeAccountId(platform), credential?.updatedAt);
@@ -956,7 +995,9 @@ class AppServices extends ChangeNotifier {
           accountErrors[platform] = e.message;
         } else {
           accountNeedsLogin.remove(platform);
-          accountErrors[platform] = '容量读取失败，点击重试';
+          accountErrors[platform] = platform == CloudPlatform.webdav
+              ? '连接失败，点击重试'
+              : '容量读取失败，点击重试';
         }
       }
     } finally {
@@ -1013,6 +1054,7 @@ class AppServices extends ChangeNotifier {
         draft.obj('settings'),
       ).update(changes).toJson();
     });
+    uploads.settingsChanged();
     await downloads.settingsChanged();
     rapidTransfers.settingsChanged();
   }
@@ -1218,6 +1260,8 @@ class AppServices extends ChangeNotifier {
     await lan.close();
     await uploads.close();
     await downloads.close();
+    final dav = cloud.connector(CloudPlatform.webdav);
+    if (dav is WebDavConnector) await dav.close();
     cleanups.progress.close();
     _closed = true;
     clipboard.dispose();

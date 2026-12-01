@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:asterlink/domain/download_destination.dart';
 import 'package:flutter/foundation.dart';
 import 'package:asterlink/data/app_update_service.dart';
 import 'package:asterlink/data/cleanup_outbox.dart';
@@ -15,6 +16,9 @@ import 'package:asterlink/platform/windows_actions.dart';
 import 'package:asterlink/platform/quark_transfer_device.dart';
 import 'support.dart';
 
+const updatePackageSha256 =
+    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
 class UpdateDownloads extends ChangeNotifier implements DownloadManager {
   final records = <DownloadTask>[];
   int created = 0, resumed = 0;
@@ -23,7 +27,12 @@ class UpdateDownloads extends ChangeNotifier implements DownloadManager {
   @override
   DownloadTask? task(String id) => records.where((t) => t.id == id).firstOrNull;
   @override
-  Future<String> enqueue(DownloadSpec spec, {int? connections}) async {
+  Future<String> enqueue(
+    DownloadSpec spec, {
+    int? connections,
+    String? destination,
+    DownloadDestinationSelection? location,
+  }) async {
     final id = 'update-${++created}';
     records.add(
       DownloadTask(id: id, spec: spec, createdAt: created, total: 1024),
@@ -117,6 +126,19 @@ class UpdateFixture {
     JsonHttp? transport,
     QuarkTransferDevice? quarkTransferDevice,
   }) {
+    if (platform == 'windows') {
+      final update = current!;
+      current = RemoteUpdate(
+        update.version,
+        update.build,
+        update.downloadUrl,
+        update.notes,
+        inAppDownloadUrl: update.inAppDownloadUrl,
+        inAppPasscode: update.inAppPasscode,
+        packageSha256: updatePackageSha256,
+        packageSize: 1024,
+      );
+    }
     final http = transport ?? FakeHttp();
     cleanups = CleanupOutbox(store, http);
     cloud = CloudRepository(

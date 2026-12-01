@@ -41,17 +41,20 @@ Size? playbackRenderSize({
   );
 }
 
-/// Require two bad, advancing windows before reducing rendering work once.
+/// Require two bad, advancing windows before reducing rendering work.
 /// Counter resets, seeks, buffering and pauses never trigger a downgrade.
 class PlaybackDropPolicy {
   Duration? _at;
   int? _drops;
   int _badWindows = 0;
+  double _stableSeconds = 0;
+  Duration? _changedAt;
   bool downgraded = false;
   void resetWindow() {
     _at = null;
     _drops = null;
     _badWindows = 0;
+    _stableSeconds = 0;
   }
 
   bool observe({
@@ -72,18 +75,44 @@ class PlaybackDropPolicy {
         drops < previous ||
         elapsed <= at) {
       _badWindows = 0;
+      _stableSeconds = 0;
+      if (!eligible) {
+        _at = null;
+        _drops = null;
+      }
       return false;
     }
     final seconds = (elapsed - at).inMicroseconds / 1000000;
     if (seconds < 5 || seconds > 20) {
       _badWindows = 0;
+      _stableSeconds = 0;
       return false;
     }
     final delta = drops - previous;
+    if (downgraded) {
+      _stableSeconds = delta / (fps * seconds) <= .005
+          ? _stableSeconds + seconds
+          : 0;
+      if (_stableSeconds < 60 ||
+          elapsed - _changedAt! < const Duration(seconds: 90)) {
+        return false;
+      }
+      downgraded = false;
+      _changedAt = elapsed;
+      resetWindow();
+      return true;
+    }
     _badWindows = delta >= 10 && delta / (fps * seconds) >= .05
         ? _badWindows + 1
         : 0;
-    if (downgraded || _badWindows < 2) return false;
-    return downgraded = true;
+    if (_badWindows < 2 ||
+        _changedAt != null &&
+            elapsed - _changedAt! < const Duration(seconds: 30)) {
+      return false;
+    }
+    downgraded = true;
+    _changedAt = elapsed;
+    _stableSeconds = 0;
+    return true;
   }
 }

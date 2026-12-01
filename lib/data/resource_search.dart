@@ -309,12 +309,10 @@ class ResourceSearch extends ChangeNotifier with WidgetsBindingObserver {
     if (!_closed) notifyListeners();
   }
 
+  List<String> get allHistory =>
+      ResourceSearchHistory.read(store.data['resourceSearchHistory']);
   List<String> get history =>
-      (store.data['resourceSearchHistory'] as List? ?? [])
-          .whereType<String>()
-          .where((e) => e.length <= 120)
-          .take(12)
-          .toList();
+      allHistory.take(ResourceSearchHistory.recentLimit).toList();
   List<ResourceSearchHit> get allItems => List.unmodifiable(_hits.values);
   static const defaultCloudPriority = [
     CloudPlatform.quark,
@@ -547,12 +545,10 @@ class ResourceSearch extends ChangeNotifier with WidgetsBindingObserver {
             .change((draft) {
               // Recheck after queued state changes, including enabling incognito.
               if (draft.obj('resourceSearch').boolean('incognito')) return;
-              final recent = (draft['resourceSearchHistory'] as List? ?? [])
-                  .whereType<String>();
-              draft['resourceSearchHistory'] = [
+              draft['resourceSearchHistory'] = ResourceSearchHistory.read([
                 term,
-                ...recent.where((e) => e.toLowerCase() != term.toLowerCase()),
-              ].take(12).toList();
+                ...ResourceSearchHistory.read(draft['resourceSearchHistory']),
+              ]);
             })
             .catchError((Object _) {}),
       );

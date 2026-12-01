@@ -14,7 +14,7 @@ import '../transfer_md5.dart';
 import '../../domain/rapid_transfer.dart';
 import '../../core/operation_progress.dart';
 import '../../diagnostics/app_log.dart';
-import 'baidu_link_service.dart';
+import 'baidu_resolved_link.dart';
 import 'baidu_app_client.dart';
 import 'baidu_public_parser.dart';
 import 'baidu_playback.dart';
@@ -63,7 +63,7 @@ class BaiduConnector extends CloudConnector {
     if (known != null) return known;
     // Web list MD5 may be transformed; never treat it as the content digest.
     // Personal metadata supplies an original-file URL without saving a share
-    // or calling the application's download-link service.
+    // or activating a preview session.
     if (c == null) return null;
     if (s.mode == BrowseMode.share) {
       if (fileKind(file.name) != FileKind.video) return null;
@@ -611,11 +611,8 @@ class BaiduConnector extends CloudConnector {
     );
   }
 
-  /// 账号视频下载使用在线播放取链，小于 300 MB 的普通文件优先内置预览。
-  /// 其余普通文件及预览失败时使用中转直链，保留原本的本地回退。
-  /// 公益分享使用独立解析站；文件内容由客户端直接读取返回的媒体地址。
-  /// 因百度网盘接口的特殊性，服务端取链实现暂不开源，避免公开后接口很快失效。
-  /// 后续会根据接口稳定性和实际情况考虑开源；此处保留客户端对接与下载流程。
+  /// 账号普通文件通过设备内置接口向百度取链，视频沿用 App/DLNA 播放接口。
+  /// 公益分享使用用户单独选择的解析站。
   @override
   Future<DownloadSpec> download(
     BrowseSession s,
@@ -627,7 +624,7 @@ class BaiduConnector extends CloudConnector {
       return _publicParser.download(s, file);
     }
     // Video downloads use a fresh ticket from the same API as online playback.
-    // Keep ordinary files on the account relay/local-preview download route.
+    // Ordinary files use the built-in local preview/official download APIs.
     if (fileKind(file.name) == FileKind.video) {
       return playback(s, file, c);
     }
@@ -708,15 +705,13 @@ class BaiduConnector extends CloudConnector {
       expectedSize: file.size,
       checksumType: file.hashType,
       checksumValue: file.hashValue,
-      headers: direct.profile == 'baidu_direct'
-          ? direct.headers
-          : {
-              'Cookie': ck,
-              'User-Agent': _client.downloadUserAgent,
-              'Referer': 'https://pan.baidu.com/',
-              'Accept-Encoding': 'identity',
-              'Content-Transfer-Encoding': 'binary',
-            },
+      headers: {
+        'Cookie': ck,
+        'User-Agent': _client.downloadUserAgent,
+        'Referer': 'https://pan.baidu.com/',
+        'Accept-Encoding': 'identity',
+        'Content-Transfer-Encoding': 'binary',
+      },
       cleanup: cleanup,
       source: transfer == null ? null : {'baiduTransfer': transfer},
       profile: direct.profile,
@@ -1053,6 +1048,11 @@ class BaiduConnector extends CloudConnector {
             // uploadid + partseq identify the same temporary block on every
             // node; switching nodes never commits a second user file.
             if (!error.retryable || serverIndex + 1 >= servers.length) rethrow;
+            serverIndex++;
+          } on UploadResponseFailure catch (error) {
+            RequestScope.checkpoint();
+            if (!error.transient || serverIndex + 1 >= servers.length) rethrow;
+            await RequestScope.wait(Duration(seconds: serverIndex + 1));
             serverIndex++;
           }
         }

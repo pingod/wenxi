@@ -163,6 +163,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text(action));
     await tester.pumpAndSettle();
+    if (action == '收藏') {
+      await tester.tap(find.byKey(const Key('favorite-details-save')));
+      await tester.pumpAndSettle();
+    }
   }
 
   browserTest(

@@ -38,14 +38,13 @@ import 'ui/search_security_dialog.dart';
 import 'ui/announcements_page.dart';
 import 'ui/device_link_page.dart';
 import 'ui/donate_page.dart';
-import 'ui/about_dialog.dart';
 import 'ui/download_shutdown_prompt.dart';
 import 'ui/guest_download_prompt.dart';
 import 'ui/mobile_data_download_prompt.dart';
 import 'ui/player_page.dart';
 import 'ui/floating_playback_host.dart';
 import 'playback/floating_playback.dart';
-import 'playback/windows_player_components.dart';
+import 'playback/playback_runtime.dart';
 import 'ui/independent_player_app.dart';
 import 'playback/independent_player_window.dart';
 import 'platform/external_open.dart';
@@ -53,9 +52,11 @@ import 'playback/external_playback.dart';
 import 'platform/desktop_platform.dart';
 import 'platform/windows_pip.dart';
 import 'platform/windows_window_theme.dart';
+import 'platform/windows_clipboard_keys.dart';
 
 void main(List<String> arguments) {
   WidgetsFlutterBinding.ensureInitialized();
+  installWindowsClipboardKeys();
   if (arguments.length == 2 && arguments.first == independentPlayerArgument) {
     runApp(IndependentPlayerApp(endpoint: arguments[1]));
     return;
@@ -86,36 +87,53 @@ void main(List<String> arguments) {
 
 Future<void> _initializeRuntime() async {
   await DiagnosticRuntime.start();
-  await initializeMediaRuntime();
   if (isDesktopPlatform) {
-    await windowManager.ensureInitialized();
-    unawaited(
-      windowManager.waitUntilReadyToShow(
-        const WindowOptions(
-          title: '文析助手',
-          size: Size(1100, 780),
-          minimumSize: appWindowMinimumSize,
-          center: true,
-        ),
-        () async {
-          await windowManager.show();
-          await windowManager.focus();
-        },
-      ),
-    );
+    try {
+      await windowManager.ensureInitialized();
+      unawaited(
+        windowManager
+            .waitUntilReadyToShow(
+              const WindowOptions(
+                title: '文析助手',
+                size: Size(1100, 780),
+                minimumSize: appWindowMinimumSize,
+                center: true,
+                skipTaskbar: false,
+              ),
+            )
+            .then((_) async {
+              await windowManager.show();
+              await windowManager.focus();
+            })
+            .catchError((Object error, StackTrace stack) {
+              DiagnosticLog.error('window.presentation_failed', error, stack);
+            }),
+      );
+    } catch (error, stack) {
+      // The native runner owns the main window; optional window settings
+      // cannot prevent account restoration, parsing or downloads.
+      DiagnosticLog.error('window.initialize_failed', error, stack);
+    }
   }
 }
 
 class AppBootstrap extends StatefulWidget {
-  const AppBootstrap({super.key, this.initializeRuntime, this.servicesLoader});
+  const AppBootstrap({
+    super.key,
+    this.initializeRuntime,
+    this.servicesLoader,
+    this.playbackRuntime,
+  });
   final Future<void> Function()? initializeRuntime;
   final Future<AppServices> Function()? servicesLoader;
+  final PlaybackRuntime? playbackRuntime;
   @override
   State<AppBootstrap> createState() => _BootstrapState();
 }
 
 class _BootstrapState extends State<AppBootstrap> {
   bool _runtimeInitialized = false;
+  bool _playbackPreloadStarted = false;
   late Future<AppServices> services = _startServices();
   Future<AppServices> _startServices() {
     final pending = loadServices();
@@ -151,7 +169,16 @@ class _BootstrapState extends State<AppBootstrap> {
         'app.runtime_ready',
         fields: {'elapsedMs': startup.elapsedMilliseconds},
       );
-      return await (widget.servicesLoader ?? AppServices.open)();
+      final result = await (widget.servicesLoader ?? AppServices.open)();
+      if (!_playbackPreloadStarted) {
+        _playbackPreloadStarted = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            (widget.playbackRuntime ?? PlaybackRuntime.shared).preload();
+          }
+        });
+      }
+      return result;
     } catch (error, stack) {
       DiagnosticLog.error(
         _runtimeInitialized ? 'app.services_failed' : 'app.bootstrap_failed',
@@ -624,6 +651,7 @@ class _MainShellState extends State<MainShell>
       await _windowVisibility.run(() async {
         if (!mounted || _exiting) return;
         await windowManager.setPreventClose(true);
+        await _keepTaskbarEntry();
         // AppIndicator reads PNG/SVG icons; .ico is a Windows-only container.
         final trayIcon = _trayIconPath();
         if (trayIcon != null) await trayManager.setIcon(trayIcon);
@@ -645,8 +673,6 @@ class _MainShellState extends State<MainShell>
         );
         trayReady = true;
       });
-      // Also handles a minimize that happened while the tray was starting.
-      onWindowMinimize();
     } catch (error, stack) {
       DiagnosticLog.error('app.tray_init_failed', error, stack);
     }
@@ -686,25 +712,24 @@ class _MainShellState extends State<MainShell>
         await windowManager.hide();
       });
 
+  Future<void> _keepTaskbarEntry() async {
+    if (!Platform.isWindows) return;
+    try {
+      await windowManager.setSkipTaskbar(false);
+    } catch (error, stack) {
+      DiagnosticLog.error('app.taskbar_entry_failed', error, stack);
+    }
+  }
+
   Future<void> _showWindow() => _windowVisibility.run(() async {
     if (!mounted || _exiting) return;
     // show() restores only minimized windows, preserving maximized/PiP bounds.
     await windowManager.show();
     if (!mounted || _exiting) return;
+    await _keepTaskbarEntry();
+    if (!mounted || _exiting) return;
     await windowManager.focus();
   });
-
-  @override
-  void onWindowMinimize() {
-    unawaited(
-      _hideToTray(minimizedOnly: true).catchError((
-        Object error,
-        StackTrace stack,
-      ) {
-        DiagnosticLog.error('app.tray_hide_failed', error, stack);
-      }),
-    );
-  }
 
   @override
   void onTrayIconMouseDown() {
@@ -946,8 +971,6 @@ class _MainShellState extends State<MainShell>
         await _clearDownloads();
       case 'clear-failed':
         await _clearDownloads(failedOnly: true);
-      case 'about':
-        await showWenxiAbout(context, widget.services.control);
       case 'donate':
         await Navigator.push<void>(
           context,
@@ -1069,14 +1092,7 @@ class _MainShellState extends State<MainShell>
         icon: CupertinoIcons.exclamationmark_circle,
       ),
     ],
-    _ => const [
-      AppMenuAction(value: 'donate', label: '打赏作者', icon: CupertinoIcons.gift),
-      AppMenuAction(
-        value: 'about',
-        label: '关于文析助手',
-        icon: CupertinoIcons.info_circle,
-      ),
-    ],
+    _ => const [],
   };
   Widget _navigation(BuildContext context, {required bool rail}) =>
       AppNavigation(
@@ -1172,6 +1188,13 @@ class _MainShellState extends State<MainShell>
                           child: selected == 0
                               ? AnnouncementButton(
                                   widget.services.announcements,
+                                )
+                              : selected == 4
+                              ? IconButton(
+                                  key: const Key('mine-donate'),
+                                  tooltip: '打赏作者',
+                                  onPressed: () => _menu('donate'),
+                                  icon: const Icon(CupertinoIcons.gift),
                                 )
                               : AppPopupMenuButton<String>(
                                   tooltip: '更多操作',

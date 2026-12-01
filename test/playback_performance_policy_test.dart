@@ -194,8 +194,42 @@ void main() {
       expect(sample(30, 0), isFalse); // native counter reset
       expect(sample(40, 40, eligible: false), isFalse);
       expect(sample(50, 80), isFalse);
-      expect(sample(60, 120), isTrue);
-      expect(sample(70, 200), isFalse);
+      expect(
+        sample(60, 120),
+        isFalse,
+      ); // two full eligible windows after resume
+      expect(sample(70, 200), isTrue);
+      expect(sample(80, 280), isFalse);
+    },
+  );
+  test(
+    'Recovery requires sustained stability and does not count paused time',
+    () {
+      final policy = PlaybackDropPolicy();
+      bool sample(int second, int drops, {bool eligible = true}) =>
+          policy.observe(
+            elapsed: Duration(seconds: second),
+            drops: drops,
+            fps: 60,
+            eligible: eligible,
+          );
+      sample(0, 0);
+      sample(10, 40);
+      expect(sample(20, 80), isTrue);
+      for (var s = 30; s <= 70; s += 10) {
+        expect(sample(s, 80), isFalse);
+      }
+      sample(80, 80, eligible: false);
+      sample(180, 80);
+      for (var s = 190; s < 240; s += 10) {
+        expect(sample(s, 80), isFalse);
+      }
+      expect(sample(240, 80), isTrue);
+      expect(policy.downgraded, isFalse);
+      expect(sample(250, 120), isFalse);
+      expect(sample(260, 160), isFalse);
+      expect(sample(270, 200), isTrue);
+      expect(policy.downgraded, isTrue);
     },
   );
 }
